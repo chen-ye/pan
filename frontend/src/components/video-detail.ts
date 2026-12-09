@@ -1,14 +1,8 @@
 import { css, html, LitElement } from "lit";
 import { SignalWatcher } from "@lit-labs/signals";
-import Hls, {
-  type FragmentLoaderContext,
-  type HlsConfig,
-  type Loader,
-  type LoaderCallbacks,
-  type LoaderConfiguration,
-  type LoaderStats,
-} from "hls.js";
-import { State } from "../state.ts";
+import Hls from "hls.js";
+import { clampPlaybackSpeed, State } from "../state.ts";
+import { CoalescingFragmentSession } from "../utils/hls-fragment-loader.ts";
 import {
   bucketDetectionMarkers,
   buildChronoUrl,
@@ -20,6 +14,7 @@ import {
 import "@shoelace-style/shoelace/dist/components/button/button.js";
 import "@shoelace-style/shoelace/dist/components/icon/icon.js";
 import "@shoelace-style/shoelace/dist/components/range/range.js";
+import type SlRange from "@shoelace-style/shoelace/dist/components/range/range.js";
 import "@shoelace-style/shoelace/dist/components/tag/tag.js";
 import "@shoelace-style/shoelace/dist/components/progress-bar/progress-bar.js";
 
@@ -29,271 +24,6 @@ function formatDuration(seconds?: number) {
   const m = Math.floor((seconds % 3600) / 60);
   const s = Math.floor(seconds % 60);
   return (h > 0 ? `${h}h ` : "") + `${m}m ${s}s`;
-}
-
-function extractTimescale(buf: Uint8Array): number {
-  for (let i = 0; i <= buf.length - 24; i++) {
-    if (
-      buf[i] === 0x6d && // 'm'
-      buf[i + 1] === 0x64 && // 'd'
-      buf[i + 2] === 0x68 && // 'h'
-      buf[i + 3] === 0x64 // 'd'
-    ) {
-      const ver = buf[i + 4];
-      const view = new DataView(buf.buffer, buf.byteOffset + i);
-      const ts = ver === 1 ? view.getUint32(24) : view.getUint32(16);
-      if (ts > 0) return ts;
-    }
-  }
-  return 150000;
-}
-
-function sanitizeFragment(data: Uint8Array, startTimeSec: number, timescale: number): Uint8Array {
-  if (data.length < 16) return data;
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-
-  // Check if first box is moof
-  const moofSize = view.getUint32(0);
-  const tag = String.fromCharCode(data[4], data[5], data[6], data[7]);
-  if (tag !== "moof" || moofSize > data.length || moofSize < 16) return data;
-
-  let p = 8;
-  let mfhdBox: Uint8Array | null = null;
-  let videoTraf: Uint8Array | null = null;
-
-  while (p + 8 <= moofSize) {
-    const bSize = view.getUint32(p);
-    const bTag = String.fromCharCode(data[p + 4], data[p + 5], data[p + 6], data[p + 7]);
-    if (bSize < 8 || p + bSize > moofSize) break;
-
-    if (bTag === "mfhd") {
-      mfhdBox = data.subarray(p, p + bSize);
-    } else if (bTag === "traf") {
-      // Find tfhd inside traf to check track ID
-      let tp = p + 8;
-      let trkId = 0;
-      while (tp + 8 <= p + bSize) {
-        const tbSize = view.getUint32(tp);
-        const tbTag = String.fromCharCode(data[tp + 4], data[tp + 5], data[tp + 6], data[tp + 7]);
-        if (tbTag === "tfhd" && tp + 16 <= p + bSize) {
-          trkId = view.getUint32(tp + 12);
-          break;
-        }
-        tp += tbSize;
-      }
-      if (trkId === 1) { // Video track ID
-        videoTraf = data.subarray(p, p + bSize);
-      }
-    }
-    p += bSize;
-  }
-
-  if (!mfhdBox || !videoTraf) return data;
-
-  // Deconstruct videoTraf boxes into an array of boxes
-  const trafBoxes: { tag: string; data: Uint8Array }[] = [];
-  let tp = 8;
-  let tfdtFound = false;
-  const trafView = new DataView(videoTraf.buffer, videoTraf.byteOffset, videoTraf.byteLength);
-
-  while (tp + 8 <= videoTraf.length) {
-    const tbSize = trafView.getUint32(tp);
-    const tbTag = String.fromCharCode(videoTraf[tp + 4], videoTraf[tp + 5], videoTraf[tp + 6], videoTraf[tp + 7]);
-    if (tbSize < 8 || tp + tbSize > videoTraf.length) break;
-
-    const boxBytes = videoTraf.slice(tp, tp + tbSize);
-
-    if (tbTag === "tfhd") {
-      // tfhd: size(4), 'tfhd'(4), ver(1), flags(3), track_id(4)
-      const flags = (boxBytes[9] << 16) | (boxBytes[10] << 8) | boxBytes[11];
-      const trackId = new DataView(boxBytes.buffer, boxBytes.byteOffset).getUint32(12);
-
-      let optP = 16;
-      if (flags & 0x000001) {
-        // base-data-offset present (8 bytes) -> MUST be stripped for MSE compliance
-        optP += 8;
-      }
-      const restOfTfhd = boxBytes.subarray(optP);
-
-      // New flags: clear 0x000001 (base-data-offset), set 0x020000 (default-base-is-moof)
-      const newFlags = (flags & ~0x000001) | 0x020000;
-      const newTfhdLen = 16 + restOfTfhd.length;
-      const newTfhd = new Uint8Array(newTfhdLen);
-      const newTfhdView = new DataView(newTfhd.buffer);
-      newTfhdView.setUint32(0, newTfhdLen);
-      newTfhd.set([0x74, 0x66, 0x68, 0x64], 4); // "tfhd"
-      newTfhd[8] = boxBytes[8]; // version
-      newTfhd[9] = (newFlags >> 16) & 0xff;
-      newTfhd[10] = (newFlags >> 8) & 0xff;
-      newTfhd[11] = newFlags & 0xff;
-      newTfhdView.setUint32(12, trackId);
-      newTfhd.set(restOfTfhd, 16);
-
-      trafBoxes.push({ tag: tbTag, data: newTfhd });
-    } else if (tbTag === "tfdt") {
-      tfdtFound = true;
-      trafBoxes.push({ tag: tbTag, data: boxBytes });
-    } else if (tbTag === "trun") {
-      // In trun: size(4), 'trun'(4), ver(1), flags(3), sample_count(4)
-      const flags = (boxBytes[9] << 16) | (boxBytes[10] << 8) | boxBytes[11];
-      const sampleCount = new DataView(boxBytes.buffer, boxBytes.byteOffset).getUint32(12);
-
-      let trunBox: Uint8Array;
-      if (flags & 0x000001) {
-        // data-offset already present
-        trunBox = boxBytes;
-      } else {
-        // Add data-offset (4 bytes) and set flag 0x000001
-        const newFlags = flags | 0x000001;
-        const newLen = boxBytes.length + 4;
-        trunBox = new Uint8Array(newLen);
-        const trunView = new DataView(trunBox.buffer);
-        trunView.setUint32(0, newLen);
-        trunBox.set([0x74, 0x72, 0x75, 0x6e], 4); // "trun"
-        trunBox[8] = boxBytes[8]; // version
-        trunBox[9] = (newFlags >> 16) & 0xff;
-        trunBox[10] = (newFlags >> 8) & 0xff;
-        trunBox[11] = newFlags & 0xff;
-        trunView.setUint32(12, sampleCount);
-        trunView.setUint32(16, 0); // placeholder for data-offset
-        trunBox.set(boxBytes.subarray(16), 20);
-      }
-      trafBoxes.push({ tag: tbTag, data: trunBox });
-    } else {
-      trafBoxes.push({ tag: tbTag, data: boxBytes });
-    }
-
-    tp += tbSize;
-  }
-
-  // If no tfdt, inject one (version 1, 20 bytes) right after tfhd
-  if (!tfdtFound) {
-    const tfdtBox = new Uint8Array(20);
-    const tfdtView = new DataView(tfdtBox.buffer);
-    tfdtView.setUint32(0, 20);
-    tfdtBox.set([0x74, 0x66, 0x64, 0x74], 4); // "tfdt"
-    tfdtBox[8] = 1; // version 1
-    const ticks = BigInt(Math.max(0, Math.round(startTimeSec * timescale)));
-    tfdtView.setBigUint64(12, ticks);
-    trafBoxes.splice(1, 0, { tag: "tfdt", data: tfdtBox });
-  }
-
-  // Calculate new video_traf length
-  const trafPayloadLen = trafBoxes.reduce((acc, b) => acc + b.data.length, 0);
-  const newTrafLen = 8 + trafPayloadLen;
-  const newTraf = new Uint8Array(newTrafLen);
-  const newTrafView = new DataView(newTraf.buffer);
-  newTrafView.setUint32(0, newTrafLen);
-  newTraf.set([0x74, 0x72, 0x61, 0x66], 4); // "traf"
-
-  let offsetInTraf = 8;
-  for (const b of trafBoxes) {
-    newTraf.set(b.data, offsetInTraf);
-    offsetInTraf += b.data.length;
-  }
-
-  // Calculate newMoofLen: 8 (moof header) + mfhdBox.length + newTraf.length
-  const newMoofLen = 8 + mfhdBox.length + newTraf.length;
-  const dataOffsetVal = newMoofLen + 8; // start of mdat payload
-
-  // Write data_offset into trun in newTraf
-  for (let q = 8; q + 8 <= newTraf.length; ) {
-    const s = newTrafView.getUint32(q);
-    const t = String.fromCharCode(newTraf[q + 4], newTraf[q + 5], newTraf[q + 6], newTraf[q + 7]);
-    if (t === "trun" && q + 20 <= newTraf.length) {
-      newTrafView.setInt32(q + 16, dataOffsetVal);
-      break;
-    }
-    q += s;
-  }
-
-  // Construct new moof
-  const newMoof = new Uint8Array(newMoofLen);
-  const newMoofView = new DataView(newMoof.buffer);
-  newMoofView.setUint32(0, newMoofLen);
-  newMoof.set([0x6d, 0x6f, 0x6f, 0x66], 4); // "moof"
-  newMoof.set(mfhdBox, 8);
-  newMoof.set(newTraf, 8 + mfhdBox.length);
-
-  // Combine new moof with mdat
-  const mdatData = data.subarray(moofSize);
-  const result = new Uint8Array(newMoofLen + mdatData.length);
-  result.set(newMoof, 0);
-  result.set(mdatData, newMoofLen);
-  return result;
-}
-
-let activeVideoTimescale = 150000;
-
-class VideoOnlyFragmentLoader implements Loader<FragmentLoaderContext> {
-  private loader: Loader<FragmentLoaderContext>;
-
-  constructor(config: HlsConfig) {
-    const DefaultLoader = Hls.DefaultConfig.loader as unknown as new (
-      cfg: HlsConfig,
-    ) => Loader<FragmentLoaderContext>;
-    this.loader = new DefaultLoader(config);
-  }
-
-  get context(): FragmentLoaderContext | null {
-    return this.loader.context;
-  }
-
-  set context(val: FragmentLoaderContext | null) {
-    this.loader.context = val;
-  }
-
-  get stats(): LoaderStats {
-    return this.loader.stats;
-  }
-
-  set stats(val: LoaderStats) {
-    this.loader.stats = val;
-  }
-
-  destroy(): void {
-    this.loader.destroy();
-  }
-
-  abort(): void {
-    this.loader.abort();
-  }
-
-  getCacheAge(): number | null {
-    return this.loader.getCacheAge ? this.loader.getCacheAge() : null;
-  }
-
-  getResponseHeader(name: string): string | null {
-    return this.loader.getResponseHeader ? this.loader.getResponseHeader(name) : null;
-  }
-
-  load(
-    context: FragmentLoaderContext,
-    config: LoaderConfiguration,
-    callbacks: LoaderCallbacks<FragmentLoaderContext>,
-  ): void {
-    const wrappedCallbacks: LoaderCallbacks<FragmentLoaderContext> = {
-      ...callbacks,
-      onSuccess: (response, stats, ctx, networkDetails) => {
-        if (response.data instanceof ArrayBuffer && response.data.byteLength >= 16) {
-          const u8 = new Uint8Array(response.data);
-          const tag = String.fromCharCode(u8[4], u8[5], u8[6], u8[7]);
-          if (tag === "ftyp" || tag === "moov") {
-            activeVideoTimescale = extractTimescale(u8);
-          } else if (tag === "moof") {
-            const startSec = context.frag?.start ?? 0;
-            const sanitized = sanitizeFragment(u8, startSec, activeVideoTimescale);
-            response.data = sanitized.buffer.slice(
-              sanitized.byteOffset,
-              sanitized.byteOffset + sanitized.byteLength,
-            );
-          }
-        }
-        callbacks.onSuccess(response, stats, ctx, networkDetails);
-      },
-    };
-    this.loader.load(context, config, wrappedCallbacks);
-  }
 }
 
 export class VideoDetail extends SignalWatcher(LitElement) {
@@ -310,6 +40,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
   private hls: Hls | null;
   private isDraggingScrubber: boolean;
   private wasPlayingBeforeScrub: boolean;
+  private isApplyingPlaybackRate: boolean;
 
   static override properties = {
     state: { attribute: false },
@@ -332,6 +63,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     this.hls = null;
     this.isDraggingScrubber = false;
     this.wasPlayingBeforeScrub = false;
+    this.isApplyingPlaybackRate = false;
   }
 
   static override styles = [css`
@@ -683,7 +415,26 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     }
   }
 
+  private applyPlaybackSpeed(video: HTMLVideoElement) {
+    const targetSpeed = clampPlaybackSpeed(this.state.playbackSpeed.get());
+    this.isApplyingPlaybackRate = true;
+    try {
+      if (video.defaultPlaybackRate !== targetSpeed) {
+        video.defaultPlaybackRate = targetSpeed;
+      }
+      if (video.playbackRate !== targetSpeed) {
+        video.playbackRate = targetSpeed;
+      }
+    } catch (err) {
+      console.warn("Failed to apply playback rate:", err);
+    } finally {
+      this.isApplyingPlaybackRate = false;
+    }
+  }
+
   private setupVideo(video: HTMLVideoElement, path: string) {
+    this.applyPlaybackSpeed(video);
+
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;
@@ -693,6 +444,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     const mp4Url = `/videos/${path}`;
 
     const fallbackToMp4 = (reason?: string) => {
+      this.applyPlaybackSpeed(video);
       if (this.hls) {
         this.hls.destroy();
         this.hls = null;
@@ -702,6 +454,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       }
       const currentTime = video.currentTime;
       video.src = mp4Url;
+      this.applyPlaybackSpeed(video);
       if (currentTime > 0) {
         video.currentTime = currentTime;
       }
@@ -709,11 +462,18 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     };
 
     if (Hls.isSupported()) {
+      let hlsInstance: Hls | null = null;
+      const fragmentSession = new CoalescingFragmentSession({
+        getFragments: (level) => hlsInstance?.levels?.[level]?.details?.fragments,
+      });
+
       const hls = new Hls({
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
+        maxBufferLength: 120,
+        maxMaxBufferLength: 180,
+        backBufferLength: 30,
+        startFragPrefetch: true,
         enableWorker: true,
-        fLoader: VideoOnlyFragmentLoader,
+        fLoader: fragmentSession.createLoaderClass(),
         manifestLoadingTimeOut: 45000,
         manifestLoadingMaxRetry: 4,
         manifestLoadingRetryDelay: 1000,
@@ -773,6 +533,10 @@ export class VideoDetail extends SignalWatcher(LitElement) {
           },
         },
       });
+      hlsInstance = hls;
+      hls.on(Hls.Events.DESTROYING, () => {
+        fragmentSession.destroy();
+      });
 
       let networkRetryCount = 0;
       let mediaRetryCount = 0;
@@ -780,10 +544,12 @@ export class VideoDetail extends SignalWatcher(LitElement) {
 
       hls.loadSource(m3u8Url);
       hls.attachMedia(video);
+      this.applyPlaybackSpeed(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         networkRetryCount = 0;
         mediaRetryCount = 0;
+        this.applyPlaybackSpeed(video);
         video.play().catch(() => {});
       });
 
@@ -822,6 +588,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
                 mediaRetryCount++;
                 console.warn(`HLS media error (${data.details}), attempting recovery...`);
                 hls.recoverMediaError();
+                this.applyPlaybackSpeed(video);
               } else {
                 fallbackToMp4(`Unrecoverable media error (${data.details})`);
               }
@@ -836,6 +603,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
       // Native HLS support (Safari on iOS where MSE is not supported)
       video.src = m3u8Url;
+      this.applyPlaybackSpeed(video);
       video.onerror = () => {
         fallbackToMp4("Native HLS error");
       };
@@ -868,15 +636,17 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       return;
     }
 
+    const video = this.shadowRoot?.querySelector("#main-video") as HTMLVideoElement | null;
     if (currentPath !== this.lastVideoPath) {
       this.lastVideoPath = currentPath;
       const track = this.shadowRoot?.querySelector("#filmstrip-track") as HTMLElement | null;
       track?.style.setProperty("--playhead-pct", "0%");
 
-      const video = this.shadowRoot?.querySelector("#main-video") as HTMLVideoElement;
       if (video) {
         this.setupVideo(video, currentPath);
       }
+    } else if (video) {
+      this.applyPlaybackSpeed(video);
     }
   }
 
@@ -924,6 +694,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
               preload="metadata"
               crossorigin="anonymous"
               @loadedmetadata="${this.onVideoLoad}"
+              @ratechange="${this.onRateChange}"
             >
             </video>
             <canvas id="overlay-canvas"></canvas>
@@ -997,11 +768,13 @@ export class VideoDetail extends SignalWatcher(LitElement) {
         <sl-range
           class="speed-slider"
           min="0.5"
-          max="18"
+          max="16"
           step="0.5"
           .value="${playbackSpeed}"
+          @sl-input="${(evt: Event) =>
+            this.setSpeed((evt.currentTarget as SlRange).value)}"
           @sl-change="${(evt: Event) =>
-            this.setSpeed((evt.target as HTMLInputElement).value)}"
+            this.setSpeed((evt.currentTarget as SlRange).value)}"
         ></sl-range>
 
         ${!this.chronoError
@@ -1241,16 +1014,47 @@ export class VideoDetail extends SignalWatcher(LitElement) {
 
   onVideoLoad(evt: Event) {
     const video = evt.target as HTMLVideoElement;
-    video.playbackRate = this.state.playbackSpeed.get();
+    this.applyPlaybackSpeed(video);
     this.requestUpdate();
   }
 
-  setSpeed(speed: string) {
-    this.state.setPlaybackSpeed(parseFloat(speed));
+  onRateChange(evt: Event) {
+    const video = evt.target as HTMLVideoElement;
+    if (
+      this.isApplyingPlaybackRate ||
+      (!video.currentSrc && !video.src && video.readyState === HTMLMediaElement.HAVE_NOTHING)
+    ) {
+      return;
+    }
+    const rate = video.playbackRate;
+    if (!Number.isFinite(rate) || rate <= 0) {
+      return;
+    }
+    const clampedSpeed = clampPlaybackSpeed(rate);
+    if (video.defaultPlaybackRate !== clampedSpeed) {
+      this.isApplyingPlaybackRate = true;
+      try {
+        video.defaultPlaybackRate = clampedSpeed;
+      } catch {
+        // Ignore unsupported defaultPlaybackRate
+      } finally {
+        this.isApplyingPlaybackRate = false;
+      }
+    }
+    if (Math.abs(this.state.playbackSpeed.get() - clampedSpeed) > 1e-6) {
+      this.state.setPlaybackSpeed(clampedSpeed);
+    }
+  }
+
+  setSpeed(speed: number | string) {
+    const parsedSpeed = typeof speed === "number" ? speed : parseFloat(speed);
+    this.state.setPlaybackSpeed(parsedSpeed);
     const video = this.shadowRoot?.querySelector(
       "#main-video",
-    ) as HTMLVideoElement;
-    if (video) video.playbackRate = parseFloat(speed);
+    ) as HTMLVideoElement | null;
+    if (video) {
+      this.applyPlaybackSpeed(video);
+    }
   }
 }
 customElements.define("video-detail", VideoDetail);

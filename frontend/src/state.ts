@@ -30,11 +30,22 @@ interface VideosResponse {
   hasMore?: boolean;
 }
 
+export const MIN_PLAYBACK_SPEED = 0.0625;
+export const MAX_PLAYBACK_SPEED = 16;
+export const DEFAULT_PLAYBACK_SPEED = 5.0;
+
+export function clampPlaybackSpeed(speed: number): number {
+  if (!Number.isFinite(speed) || speed <= 0) {
+    return DEFAULT_PLAYBACK_SPEED;
+  }
+  return Math.min(MAX_PLAYBACK_SPEED, Math.max(MIN_PLAYBACK_SPEED, speed));
+}
+
 export class State {
   videos = signal<Video[]>([]);
   currentVideoPath = signal<string | null>(null);
   currentResults = signal<Result | null>(null);
-  playbackSpeed = signal(5.0);
+  playbackSpeed = signal(DEFAULT_PLAYBACK_SPEED);
   // filterProcessed = signal(false); // Deprecated
   selectedTags = signal<Set<string>>(new Set());
 
@@ -59,7 +70,7 @@ export class State {
     const params = url.searchParams;
     if (params.has("video")) this.currentVideoPath.set(params.get("video"));
     if (params.has("speed")) {
-      this.playbackSpeed.set(parseFloat(params.get("speed")!));
+      this.setPlaybackSpeed(parseFloat(params.get("speed")!));
     }
     if (params.has("tags")) {
         const tags = params.get("tags")!.split(",");
@@ -148,7 +159,7 @@ export class State {
     if (video) params.set("video", video);
 
     const speed = this.playbackSpeed.get();
-    if (speed !== 5.0) params.set("speed", speed.toString());
+    if (speed !== DEFAULT_PLAYBACK_SPEED) params.set("speed", speed.toString());
 
     const tags = Array.from(this.selectedTags.get());
     if (tags.length > 0) params.set("tags", tags.join(","));
@@ -165,7 +176,7 @@ export class State {
   }
 
   setPlaybackSpeed(speed: number) {
-    this.playbackSpeed.set(speed);
+    this.playbackSpeed.set(clampPlaybackSpeed(speed));
   }
 
   toggleTag(tag: string) {
