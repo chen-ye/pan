@@ -40,11 +40,21 @@ export function formatSize(bytes: number) {
 }
 
 export class VideoList extends SignalWatcher(LitElement) {
-  state!: State;
+  declare state: State;
+  private loadedThumbUrls: Set<string>;
+  private thumbObserver: IntersectionObserver | null;
+  private pendingThumbTimers: Map<HTMLImageElement, ReturnType<typeof setTimeout>>;
 
   static override properties = {
     state: { attribute: false },
   };
+
+  constructor() {
+    super();
+    this.loadedThumbUrls = new Set<string>();
+    this.thumbObserver = null;
+    this.pendingThumbTimers = new Map<HTMLImageElement, ReturnType<typeof setTimeout>>();
+  }
 
   static override styles = [css`
     :host {
@@ -75,6 +85,7 @@ export class VideoList extends SignalWatcher(LitElement) {
       display: flex;
       flex-direction: column;
       gap: var(--sl-spacing-small);
+      flex-shrink: 0;
     }
     .header-row {
         display: flex;
@@ -91,6 +102,7 @@ export class VideoList extends SignalWatcher(LitElement) {
       display: flex;
       flex-direction: column;
       gap: 6px;
+      flex-shrink: 0;
       transition: background 0.2s;
     }
     .video-item:hover {
@@ -106,6 +118,7 @@ export class VideoList extends SignalWatcher(LitElement) {
       border-radius: 6px;
       overflow: hidden;
       background: var(--sl-color-neutral-200);
+      flex-shrink: 0;
     }
     .video-thumb[hidden] {
       display: none;
@@ -115,6 +128,9 @@ export class VideoList extends SignalWatcher(LitElement) {
       height: 100%;
       object-fit: cover;
       display: block;
+    }
+    .video-thumb img:not([src]) {
+      opacity: 0;
     }
     .video-header-row {
       display: flex;
@@ -233,6 +249,7 @@ export class VideoList extends SignalWatcher(LitElement) {
     .load-more {
         padding: 10px;
         text-align: center;
+        flex-shrink: 0;
     }
 
     .actions-container {
@@ -279,6 +296,56 @@ export class VideoList extends SignalWatcher(LitElement) {
 
   override connectedCallback() {
     super.connectedCallback();
+    if (typeof IntersectionObserver !== "undefined") {
+      this.thumbObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const img = entry.target as HTMLImageElement;
+            if (entry.isIntersecting) {
+              if (!this.pendingThumbTimers.has(img) && !img.getAttribute("src")) {
+                const timerId = globalThis.setTimeout(() => {
+                  this.pendingThumbTimers.delete(img);
+                  const dataSrc = img.dataset.src;
+                  if (dataSrc && img.isConnected) {
+                    img.src = dataSrc;
+                    this.loadedThumbUrls.add(dataSrc);
+                    this.thumbObserver?.unobserve(img);
+                  }
+                }, 150);
+                this.pendingThumbTimers.set(img, timerId);
+              }
+            } else {
+              const existingTimer = this.pendingThumbTimers.get(img);
+              if (existingTimer !== undefined) {
+                globalThis.clearTimeout(existingTimer);
+                this.pendingThumbTimers.delete(img);
+              }
+            }
+          }
+        },
+        { root: this, rootMargin: "160px 0px" },
+      );
+    }
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    for (const timerId of this.pendingThumbTimers.values()) {
+      globalThis.clearTimeout(timerId);
+    }
+    this.pendingThumbTimers.clear();
+    this.thumbObserver?.disconnect();
+    this.thumbObserver = null;
+  }
+
+  override updated() {
+    if (!this.thumbObserver || !this.shadowRoot) return;
+    const pendingImages = this.shadowRoot.querySelectorAll<HTMLImageElement>(
+      ".video-thumb img[data-src]:not([src])",
+    );
+    for (const img of pendingImages) {
+      this.thumbObserver.observe(img);
+    }
   }
 
   private onThumbError(evt: Event) {
@@ -357,22 +424,36 @@ export class VideoList extends SignalWatcher(LitElement) {
       ${repeat(
         this.state.videos.get(),
         (video: Video) => video.path,
-        (video: Video, index: number) => {
+        (video: Video) => {
           const job = this.state.processingJob.get();
           const isProcessing = job && job.path === video.path;
+          const thumbUrl = buildChronoUrl(video.path, 320);
+          const alreadyLoaded = this.loadedThumbUrls.has(thumbUrl);
           return html`
             <div class="video-item ${this.state.currentVideoPath.get() === video.path ? "active" : ""}"
                  @click="${() => this.state.selectVideo(video.path)}">
               <div class="video-thumb">
-                <img
-                  width="320"
-                  height="180"
-                  loading="${index < 4 ? "eager" : "lazy"}"
-                  decoding="async"
-                  src="${buildChronoUrl(video.path, 320)}"
-                  alt=""
-                  @error="${this.onThumbError}"
-                />
+                ${alreadyLoaded
+                  ? html`
+                    <img
+                      width="320"
+                      height="180"
+                      decoding="async"
+                      src="${thumbUrl}"
+                      alt=""
+                      @error="${this.onThumbError}"
+                    />
+                  `
+                  : html`
+                    <img
+                      width="320"
+                      height="180"
+                      decoding="async"
+                      data-src="${thumbUrl}"
+                      alt=""
+                      @error="${this.onThumbError}"
+                    />
+                  `}
               </div>
               <div class="video-header-row">
                 <div class="video-title" title="${video.name}">${video.name}</div>

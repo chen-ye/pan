@@ -198,17 +198,25 @@ router.post("/api/videos/durations", async (ctx) => {
   }
 
   const results: Record<string, number | undefined> = {};
-  await Promise.all(paths.map(async (p: string) => {
-    if (!p || p.includes("..")) return;
-    try {
-        const fullPath = join(CONFIG.DATA_DIR, p);
-        const duration = await metadataService.getDuration(fullPath);
-        results[p] = duration;
-    } catch (e) {
-        console.error(`Failed to get duration for ${p}:`, e);
-        results[p] = 0; // Or omit to indicate failure
-    }
-  }));
+  let nextIdx = 0;
+  const workerCount = Math.min(2, paths.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < paths.length) {
+        const currentIdx = nextIdx++;
+        const relPath = paths[currentIdx];
+        if (!relPath || relPath.includes("..")) continue;
+        try {
+          const fullPath = join(CONFIG.DATA_DIR, relPath);
+          const duration = await metadataService.getDuration(fullPath);
+          results[relPath] = duration;
+        } catch (err) {
+          console.error(`Failed to get duration for ${relPath}:`, err);
+          results[relPath] = 0;
+        }
+      }
+    }),
+  );
   ctx.response.body = results;
 });
 

@@ -55,6 +55,7 @@ services:
 
   thumbnail:
     build: ./thumbnail
+    shm_size: "512m"
     volumes:
       - ./thumbnail/server.py:/app/server.py:ro
       - nvr_data:/data:ro

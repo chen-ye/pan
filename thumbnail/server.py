@@ -1,10 +1,17 @@
+import concurrent.futures
+import json
 import logging
 import os
+import shutil
 import socket
+import statistics
+import struct
 import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlparse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -22,6 +29,166 @@ DECODE_TIMEOUT = int(os.environ.get("DECODE_TIMEOUT", "5"))
 MAX_CONCURRENT_SUMMARIES = int(os.environ.get("MAX_CONCURRENT_SUMMARIES", "2"))
 SUMMARY_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_SUMMARIES)
 SUMMARY_TIMEOUT = int(os.environ.get("SUMMARY_TIMEOUT", "90"))
+
+FMP4_MIN_SLICE_BYTES = int(os.environ.get("FMP4_MIN_SLICE_BYTES", str(8 * 1024 * 1024)))
+FMP4_SLICE_WINDOW_BYTES = int(os.environ.get("FMP4_SLICE_WINDOW_BYTES", str(int(4.5 * 1024 * 1024))))
+FMP4_MAX_CHRONO_SEEKS = int(os.environ.get("FMP4_MAX_CHRONO_SEEKS", "36"))
+FMP4_READ_WORKERS = int(os.environ.get("FMP4_READ_WORKERS", "4"))
+
+
+class Fmp4Fragment(NamedTuple):
+    orig_moof_offset: int
+    moof_size: int
+    raw_bytes: bytes
+    is_pinned: bool = False
+
+
+class Fmp4SliceBundle(NamedTuple):
+    init_bytes: bytes
+    fragments: list[Fmp4Fragment]
+
+
+def _resolve_temp_dir() -> str | None:
+    shm_path = Path("/dev/shm")
+    if shm_path.is_dir():
+        try:
+            if shutil.disk_usage(shm_path).free >= 256 * 1024 * 1024:
+                return "/dev/shm"
+        except OSError:
+            pass
+    return None
+
+
+def _compute_fmp4_seek_count(file_size: int) -> int:
+    """Scale fMP4 seek windows with clip size (~1 window per 28 MB, yielding up to 2 GOPs each)."""
+    size_mb = max(0.0, file_size / (1024 * 1024))
+    return max(11, min(FMP4_MAX_CHRONO_SEEKS, round(size_mb / 28.0)))
+
+
+def _patch_moof_base_offsets(
+    moof_mdat: bytearray,
+    moof_size: int,
+    delta: int,
+    sequence_number: int | None = None,
+) -> None:
+    """Relocate tfhd base_data_offset and optional mfhd sequence number in-place."""
+    cursor = 8
+    while cursor + 8 <= moof_size:
+        child_size, child_tag = struct.unpack_from(">I4s", moof_mdat, cursor)
+        if child_size < 8 or cursor + child_size > moof_size:
+            break
+        if child_tag == b"mfhd" and sequence_number is not None and child_size >= 16:
+            struct.pack_into(">I", moof_mdat, cursor + 12, sequence_number)
+        elif child_tag == b"traf":
+            sub_pos = cursor + 8
+            traf_end = cursor + child_size
+            while sub_pos + 8 <= traf_end:
+                sub_size, sub_tag = struct.unpack_from(">I4s", moof_mdat, sub_pos)
+                if sub_size < 8 or sub_pos + sub_size > traf_end:
+                    break
+                if sub_tag == b"tfhd" and sub_size >= 24:
+                    flags = int.from_bytes(moof_mdat[sub_pos + 9 : sub_pos + 12], "big")
+                    if flags & 0x000001:
+                        old_base = struct.unpack_from(">Q", moof_mdat, sub_pos + 16)[0]
+                        if old_base >= delta:
+                            struct.pack_into(">Q", moof_mdat, sub_pos + 16, old_base - delta)
+                sub_pos += sub_size
+        cursor += child_size
+
+
+def _write_concat_fmp4(
+    init_bytes: bytes,
+    fragments: list[Fmp4Fragment],
+    output_path: Path,
+) -> Path:
+    """Pack multiple fMP4 GOP fragments behind one ftyp+moov header for single-decoder streaming."""
+    stream_buf = bytearray(init_bytes)
+    for seq_num, frag in enumerate(fragments, start=1):
+        new_moof_offset = len(stream_buf)
+        pair_mut = bytearray(frag.raw_bytes)
+        _patch_moof_base_offsets(
+            pair_mut,
+            frag.moof_size,
+            frag.orig_moof_offset - new_moof_offset,
+            sequence_number=seq_num,
+        )
+        stream_buf.extend(pair_mut)
+    output_path.write_bytes(stream_buf)
+    return output_path
+
+
+def _select_chrono_frames(
+    scores: list[float],
+    pinned_flags: list[bool],
+    target_count: int = 11,
+    max_peaks: int = 5,
+) -> tuple[list[int], list[int]]:
+    """Select an odd-sized frame subset preserving >=50%+1 quiet background frames plus top motion peaks."""
+    total = len(scores)
+    if total == 0:
+        return [], []
+    if total < 3:
+        return [total // 2], []
+
+    final_count = min(target_count, total)
+    if final_count % 2 == 0:
+        final_count -= 1
+
+    allowed_peaks = min(max_peaks, final_count // 2)
+    peak_indices: list[int] = []
+
+    pinned_candidates = sorted(
+        [idx for idx in range(min(total, len(pinned_flags))) if pinned_flags[idx]],
+        key=lambda idx: scores[idx],
+        reverse=True,
+    )
+    for idx in pinned_candidates:
+        if len(peak_indices) >= allowed_peaks:
+            break
+        peak_indices.append(idx)
+
+    baseline = statistics.median(scores)
+    threshold = baseline + 0.25
+    motion_candidates = sorted(
+        [idx for idx, val in enumerate(scores) if val > threshold and idx not in peak_indices],
+        key=lambda idx: scores[idx],
+        reverse=True,
+    )
+
+    wide_gap = max(2, total // 18)
+    for idx in motion_candidates:
+        if len(peak_indices) >= allowed_peaks:
+            break
+        if all(abs(idx - existing) >= wide_gap for existing in peak_indices):
+            peak_indices.append(idx)
+
+    if len(peak_indices) < allowed_peaks:
+        for idx in motion_candidates:
+            if len(peak_indices) >= allowed_peaks:
+                break
+            if idx not in peak_indices and all(abs(idx - existing) >= 2 for existing in peak_indices):
+                peak_indices.append(idx)
+
+    if len(peak_indices) < min(2, allowed_peaks):
+        for idx in motion_candidates:
+            if len(peak_indices) >= min(2, allowed_peaks):
+                break
+            if idx not in peak_indices:
+                peak_indices.append(idx)
+
+    needed_bg = final_count - len(peak_indices)
+    quiet_pool = [idx for idx in range(total) if idx not in peak_indices]
+    bg_indices: list[int] = []
+    for bucket_idx in range(needed_bg):
+        lo = int(len(quiet_pool) * bucket_idx / needed_bg)
+        hi = max(lo + 1, int(len(quiet_pool) * (bucket_idx + 1) / needed_bg))
+        bucket = quiet_pool[lo:hi]
+        bg_indices.append(min(bucket, key=lambda idx: scores[idx]))
+
+    selected = sorted(peak_indices + bg_indices)
+    ordered_peaks = sorted(peak_indices, key=lambda idx: scores[idx], reverse=True)
+    peak_positions = [selected.index(idx) for idx in ordered_peaks]
+    return selected, peak_positions
 
 
 class ThumbnailHandler(BaseHTTPRequestHandler):
@@ -179,9 +346,9 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout:
-                return proc.stdout
+                return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
 
-            err_text = proc.stderr.decode("utf-8", errors="replace")
+            err_text = self._decode_text(proc.stderr)
             logger.error(
                 "GPU NVDEC decode failed for %s at %.3fs (exit code %d): %s",
                 rel_path,
@@ -237,8 +404,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout:
-                return proc.stdout
-            err_text = proc.stderr.decode("utf-8", errors="replace")
+                return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
+            err_text = self._decode_text(proc.stderr)
             logger.error(
                 "CPU fallback decode failed for %s at %.3fs (exit code %d): %s",
                 rel_path,
@@ -250,6 +417,14 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         except (subprocess.SubprocessError, OSError) as exc:
             logger.error("CPU fallback decode process error for %s at %.3fs: %s", rel_path, timestamp, exc)
             return None
+
+    @staticmethod
+    def _decode_text(payload: bytes | str | None) -> str:
+        if payload is None:
+            return ""
+        if isinstance(payload, bytes):
+            return payload.decode("utf-8", errors="replace")
+        return str(payload)
 
     def _handle_summary_request(
         self,
@@ -302,19 +477,65 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 logger.info("Client disconnected before %s summary started for %s", mode, rel_path)
                 return
 
-            duration = self._probe_duration(target_path, rel_path)
-            if duration is None or duration <= 0.0:
-                self.send_error(500, "Failed to probe video duration")
-                return
+            with tempfile.TemporaryDirectory(dir=_resolve_temp_dir()) as temp_dir_str:
+                temp_dir = Path(temp_dir_str)
+                if mode == "chrono":
+                    pinned_ratios = self._load_sidecar_detection_ratios(
+                        target_path,
+                        duration_hint=self._lookup_metadata_duration(rel_path),
+                    )
+                    file_size = target_path.stat().st_size
+                    seek_count = _compute_fmp4_seek_count(file_size)
+                    bundle = self._slice_fmp4_bundle(
+                        target_path,
+                        seek_count=seek_count,
+                        max_pairs_per_seek=2,
+                        pinned_ratios=pinned_ratios,
+                    )
+                    if bundle is not None:
+                        jpeg_bytes = self._render_fmp4_chronophotograph(
+                            bundle,
+                            rel_path,
+                            out_width,
+                            out_height,
+                            temp_dir,
+                        )
+                    else:
+                        duration = self._probe_duration(target_path, rel_path)
+                        if duration is None or duration <= 0.0:
+                            self.send_error(500, "Failed to probe video duration")
+                            return
+                        jpeg_bytes = self._render_indexed_chronophotograph(
+                            target_path,
+                            rel_path,
+                            duration,
+                            out_width,
+                            out_height,
+                        )
+                else:
+                    bundle = self._slice_fmp4_bundle(
+                        target_path,
+                        seek_count=tile_count,
+                        max_pairs_per_seek=1,
+                    )
+                    duration_val = 0.0
+                    if bundle is None:
+                        probed = self._probe_duration(target_path, rel_path)
+                        if probed is None or probed <= 0.0:
+                            self.send_error(500, "Failed to probe video duration")
+                            return
+                        duration_val = probed
 
-            if mode == "chrono":
-                jpeg_bytes = self._render_chronophotograph(
-                    target_path, rel_path, duration, out_width, out_height
-                )
-            else:
-                jpeg_bytes = self._render_filmstrip(
-                    target_path, rel_path, duration, tile_count, tile_width, tile_height
-                )
+                    jpeg_bytes = self._render_filmstrip(
+                        target_path,
+                        rel_path,
+                        duration_val,
+                        tile_count,
+                        tile_width,
+                        tile_height,
+                        bundle=bundle,
+                        temp_dir=temp_dir,
+                    )
 
             if jpeg_bytes is None:
                 self.send_error(500, f"{mode.capitalize()} summary generation failed")
@@ -323,6 +544,505 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             self._send_image_response(jpeg_bytes, send_body=send_body)
         finally:
             SUMMARY_SEMAPHORE.release()
+
+    def _load_sidecar_detection_ratios(
+        self,
+        target_path: Path,
+        duration_hint: float | None = None,
+    ) -> list[float]:
+        """Extract up to 5 temporally spaced peak detection ratios [0..1] from <video>.json."""
+        sidecar_path = Path(f"{target_path}.json")
+        try:
+            if not sidecar_path.is_file():
+                return []
+            data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return []
+
+            frame_rate = 0.0
+            clip_duration = duration_hint if (duration_hint and duration_hint > 0.0) else 0.0
+            raw_detections: list[dict[str, object]] = []
+
+            images = data.get("images")
+            if isinstance(images, list) and images and isinstance(images[0], dict):
+                first_img = images[0]
+                frame_rate = float(first_img.get("frame_rate") or 0.0)
+                total_frames = float(first_img.get("total_frames") or 0.0)
+                if clip_duration <= 0.0 and frame_rate > 0.0 and total_frames > 0.0:
+                    clip_duration = total_frames / frame_rate
+                dets = first_img.get("detections")
+                if isinstance(dets, list):
+                    raw_detections = [item for item in dets if isinstance(item, dict)]
+            elif isinstance(data.get("detections"), list):
+                meta = data.get("metadata")
+                if isinstance(meta, dict):
+                    frame_rate = float(meta.get("fps") or 0.0)
+                    total_frames = float(meta.get("total_frames") or 0.0)
+                    if clip_duration <= 0.0 and frame_rate > 0.0 and total_frames > 0.0:
+                        clip_duration = total_frames / frame_rate
+                raw_detections = [item for item in data["detections"] if isinstance(item, dict)]
+
+            if not raw_detections or clip_duration <= 0.0:
+                return []
+
+            scored_ratios: list[tuple[float, float]] = []
+            for det in raw_detections:
+                conf = float(det.get("conf") or 0.0)
+                if conf < 0.2:
+                    continue
+                if det.get("timestamp") is not None:
+                    ts = float(det["timestamp"])  # type: ignore[arg-type]
+                elif frame_rate > 0.0 and det.get("frame_number") is not None:
+                    ts = float(det["frame_number"]) / frame_rate  # type: ignore[arg-type]
+                elif frame_rate > 0.0 and det.get("frame") is not None:
+                    ts = float(det["frame"]) / frame_rate  # type: ignore[arg-type]
+                else:
+                    continue
+                if 0.0 <= ts <= clip_duration:
+                    scored_ratios.append((conf, max(0.005, min(0.995, ts / clip_duration))))
+
+            scored_ratios.sort(key=lambda item: item[0], reverse=True)
+            chosen_ratios: list[float] = []
+            for _conf, ratio in scored_ratios:
+                if len(chosen_ratios) >= 5:
+                    break
+                if all(abs(ratio - existing) >= 0.04 for existing in chosen_ratios):
+                    chosen_ratios.append(ratio)
+
+            return sorted(chosen_ratios)
+        except (OSError, ValueError, TypeError, KeyError):
+            return []
+
+    def _slice_fmp4_bundle(
+        self,
+        target_path: Path,
+        seek_count: int,
+        max_pairs_per_seek: int = 2,
+        pinned_ratios: list[float] | None = None,
+    ) -> Fmp4SliceBundle | None:
+        """Directly slice GOP fragments out of unindexed fMP4 files in parallel O(1) seeks."""
+        try:
+            file_size = target_path.stat().st_size
+            if file_size < FMP4_MIN_SLICE_BYTES:
+                return None
+
+            with target_path.open("rb") as handle:
+                header = handle.read(131072)
+                if len(header) < 32:
+                    return None
+
+                ftyp_size, ftyp_tag = struct.unpack_from(">I4s", header, 0)
+                if ftyp_tag != b"ftyp" or ftyp_size < 8 or ftyp_size > len(header):
+                    return None
+                box_pos = ftyp_size
+
+                init_end = 0
+                init_bytes = b""
+                while box_pos + 8 <= len(header):
+                    box_size, box_tag = struct.unpack_from(">I4s", header, box_pos)
+                    if box_size == 1 and box_pos + 16 <= len(header):
+                        box_size = struct.unpack_from(">Q", header, box_pos + 8)[0]
+                    if box_size < 8:
+                        return None
+                    if box_tag == b"moov":
+                        if box_size > 2 * 1024 * 1024:
+                            return None
+                        init_end = box_pos + box_size
+                        if init_end + 8 <= len(header):
+                            next_tag = header[init_end + 4 : init_end + 8]
+                            init_bytes = header[:init_end]
+                        else:
+                            handle.seek(0)
+                            extended = handle.read(init_end + 8)
+                            if len(extended) < init_end + 8:
+                                return None
+                            next_tag = extended[init_end + 4 : init_end + 8]
+                            init_bytes = extended[:init_end]
+                        if next_tag != b"moof":
+                            return None
+                        break
+                    box_pos += box_size
+
+            if not init_bytes or init_end <= 0:
+                return None
+
+            body_bytes = file_size - init_end
+            if body_bytes <= 0:
+                return None
+
+            window_size = min(FMP4_SLICE_WINDOW_BYTES, body_bytes)
+            read_tasks: list[tuple[int, int, bool]] = []
+
+            for ratio in pinned_ratios or []:
+                pinned_offset = init_end + int(body_bytes * ratio)
+                clamped_pos = max(init_end, min(pinned_offset, file_size - window_size))
+                read_tasks.append((pinned_offset, clamped_pos, True))
+
+            for idx in range(seek_count):
+                raw_offset = init_end + int(body_bytes * (idx + 0.4) / seek_count)
+                clamped_pos = max(init_end, min(raw_offset, file_size - window_size))
+                read_tasks.append((raw_offset, clamped_pos, False))
+
+            def read_one_window(task: tuple[int, int, bool]) -> list[Fmp4Fragment]:
+                target_offset, read_pos, is_pinned = task
+                with target_path.open("rb") as reader:
+                    reader.seek(read_pos)
+                    chunk = reader.read(window_size)
+                return self._extract_fragments_from_chunk(
+                    read_pos,
+                    target_offset,
+                    chunk,
+                    max_pairs=1 if is_pinned else max_pairs_per_seek,
+                    is_pinned=is_pinned,
+                )
+
+            worker_count = min(FMP4_READ_WORKERS, max(1, len(read_tasks)))
+            if worker_count <= 1:
+                nested_fragments = [read_one_window(task) for task in read_tasks]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+                    nested_fragments = list(pool.map(read_one_window, read_tasks))
+
+            if max_pairs_per_seek == 1 and not pinned_ratios:
+                tile_fragments = [group[0] for group in nested_fragments if group]
+                if len(tile_fragments) < seek_count:
+                    return None
+                return Fmp4SliceBundle(init_bytes=init_bytes, fragments=tile_fragments[:seek_count])
+
+            dedup_map: dict[int, Fmp4Fragment] = {}
+            for group in nested_fragments:
+                for frag in group:
+                    existing = dedup_map.get(frag.orig_moof_offset)
+                    if existing is None or (frag.is_pinned and not existing.is_pinned):
+                        dedup_map[frag.orig_moof_offset] = frag
+
+            ordered_fragments = sorted(dedup_map.values(), key=lambda item: item.orig_moof_offset)
+            if not ordered_fragments:
+                return None
+
+            return Fmp4SliceBundle(init_bytes=init_bytes, fragments=ordered_fragments)
+        except (OSError, struct.error) as exc:
+            logger.debug("fMP4 fast slicing skipped for %s: %s", target_path, exc)
+            return None
+
+    @staticmethod
+    def _extract_fragments_from_chunk(
+        read_pos: int,
+        target_offset: int,
+        chunk: bytes,
+        max_pairs: int,
+        is_pinned: bool,
+    ) -> list[Fmp4Fragment]:
+        found: list[Fmp4Fragment] = []
+        search_from = 0
+        while True:
+            mfhd_idx = chunk.find(b"moof\x00\x00\x00\x10mfhd", search_from)
+            if mfhd_idx < 4:
+                break
+            cursor = mfhd_idx - 4
+            if cursor + 8 > len(chunk):
+                break
+            moof_size, moof_tag = struct.unpack_from(">I4s", chunk, cursor)
+            if moof_tag != b"moof" or moof_size < 16 or cursor + moof_size + 8 > len(chunk):
+                search_from = mfhd_idx + 12
+                continue
+            mdat_size, mdat_tag = struct.unpack_from(">I4s", chunk, cursor + moof_size)
+            pair_total = moof_size + mdat_size
+            if mdat_tag != b"mdat" or mdat_size < 8 or cursor + pair_total > len(chunk):
+                break
+            found.append(
+                Fmp4Fragment(
+                    orig_moof_offset=read_pos + cursor,
+                    moof_size=moof_size,
+                    raw_bytes=chunk[cursor : cursor + pair_total],
+                    is_pinned=is_pinned,
+                )
+            )
+            search_from = cursor + pair_total
+
+        if not found:
+            return []
+        if max_pairs == 1:
+            return [min(found, key=lambda frag: abs(frag.orig_moof_offset - target_offset))]
+        if len(found) <= max_pairs:
+            return found
+        return [found[0], found[-1]]
+
+    def _score_fmp4_motion(
+        self,
+        scan_mp4: Path,
+        fragment_count: int,
+        rel_path: str,
+        use_gpu: bool,
+    ) -> list[float] | None:
+        """Pass 1: Single-decoder GPU/CPU low-res high-pass + sliding tmedian + FFmpeg signalstats."""
+        scan_radius = min(4, max(1, (fragment_count - 1) // 2))
+        if use_gpu:
+            hw_args = [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-extra_hw_frames",
+                "2",
+            ]
+            scale_expr = "scale_cuda=320:180:format=nv12,hwdownload,format=nv12,format=gray"
+        else:
+            hw_args = ["-threads", "2"]
+            scale_expr = "scale=320:180,format=gray"
+
+        filter_graph = (
+            f"{scale_expr},setpts=N,"
+            "gblur=sigma=1.0,split=2[gr][gb];"
+            "[gb]gblur=sigma=24.0[gl];"
+            "[gr][gl]blend=all_mode=grainextract,split=2[fhp][bgsrc];"
+            f"[bgsrc]tpad=start={scan_radius}:start_mode=clone:stop={scan_radius}:stop_mode=clone,"
+            f"tmedian=radius={scan_radius},setpts=N[ref];"
+            "[fhp][ref]blend=all_mode=difference,"
+            r"lut='if(gt(val\,13)\,255\,0)',"
+            "erosion,"
+            "drawbox=x=0:y=ih*0.93:w=iw*0.24:h=ih*0.07:color=black:t=fill,"
+            "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=-"
+        )
+        cmd = [
+            FFMPEG_BIN,
+            "-nostdin",
+            *hw_args,
+            "-skip_frame",
+            "nokey",
+            "-i",
+            str(scan_mp4),
+            "-an",
+            "-sn",
+            "-dn",
+            "-filter_complex",
+            filter_graph,
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=SUMMARY_TIMEOUT,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_text = self._decode_text(proc.stderr)
+                logger.warning(
+                    "Chrono motion scan (%s) failed for %s (exit %d): %s",
+                    "GPU" if use_gpu else "CPU",
+                    rel_path,
+                    proc.returncode,
+                    err_text[-400:].strip(),
+                )
+                return None
+
+            stdout_text = self._decode_text(proc.stdout)
+            scores: list[float] = []
+            for line in stdout_text.splitlines():
+                if "lavfi.signalstats.YAVG=" in line:
+                    try:
+                        scores.append(float(line.split("=", 1)[1].strip()))
+                    except ValueError:
+                        continue
+            return scores if scores else None
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.warning("Chrono motion scan error (%s) for %s: %s", "GPU" if use_gpu else "CPU", rel_path, exc)
+            return None
+
+    def _render_fmp4_chronophotograph(
+        self,
+        bundle: Fmp4SliceBundle,
+        rel_path: str,
+        out_width: int,
+        out_height: int,
+        temp_dir: Path,
+    ) -> bytes | None:
+        fragments = bundle.fragments
+        if len(fragments) < 3:
+            single_mp4 = _write_concat_fmp4(
+                bundle.init_bytes,
+                [fragments[len(fragments) // 2]],
+                temp_dir / "single.mp4",
+            )
+            return self._decode_frame_cpu(
+                single_mp4,
+                rel_path,
+                0.0,
+                f"scale={out_width}:{out_height}",
+            )
+
+        if len(fragments) > 3:
+            scan_mp4 = _write_concat_fmp4(bundle.init_bytes, fragments, temp_dir / "scan.mp4")
+            scores = self._score_fmp4_motion(scan_mp4, len(fragments), rel_path, use_gpu=True)
+            if scores is None:
+                scores = self._score_fmp4_motion(scan_mp4, len(fragments), rel_path, use_gpu=False)
+        else:
+            scores = None
+
+        if scores:
+            usable_count = min(len(fragments), len(scores))
+            pinned_flags = [frag.is_pinned for frag in fragments[:usable_count]]
+            selected_indices, peak_positions = _select_chrono_frames(
+                scores[:usable_count],
+                pinned_flags,
+                target_count=11,
+                max_peaks=5,
+            )
+            selected_fragments = [fragments[idx] for idx in selected_indices]
+        else:
+            # Fallback if motion scan produced no metadata: uniform 11-frame composite
+            step_count = min(11, len(fragments))
+            if step_count % 2 == 0:
+                step_count -= 1
+            selected_fragments = [
+                fragments[int(len(fragments) * idx / step_count)] for idx in range(step_count)
+            ]
+            peak_positions = list(range(len(selected_fragments)))
+
+        selected_mp4 = _write_concat_fmp4(
+            bundle.init_bytes,
+            selected_fragments,
+            temp_dir / "selected.mp4",
+        )
+        jpeg_bytes = self._execute_single_stream_chrono(
+            selected_mp4,
+            len(selected_fragments),
+            peak_positions,
+            out_width,
+            out_height,
+            rel_path,
+            use_gpu=True,
+        )
+        if jpeg_bytes is None:
+            jpeg_bytes = self._execute_single_stream_chrono(
+                selected_mp4,
+                len(selected_fragments),
+                peak_positions,
+                out_width,
+                out_height,
+                rel_path,
+                use_gpu=False,
+            )
+        return jpeg_bytes
+
+    def _execute_single_stream_chrono(
+        self,
+        selected_mp4: Path,
+        frame_count: int,
+        peak_positions: list[int],
+        out_width: int,
+        out_height: int,
+        rel_path: str,
+        use_gpu: bool,
+    ) -> bytes | None:
+        work_width = max(640, out_width)
+        work_height = max(360, out_height)
+        median_radius = frame_count // 2
+
+        if use_gpu:
+            hw_args = [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-extra_hw_frames",
+                "2",
+            ]
+            scale_prefix = f"scale_cuda={work_width}:{work_height}:format=nv12,hwdownload,format=nv12,format=gbrp"
+        else:
+            hw_args = ["-threads", "2"]
+            scale_prefix = f"scale={work_width}:{work_height},format=gbrp"
+
+        if not peak_positions:
+            filter_graph = (
+                f"[0:v]{scale_prefix},trim=end_frame={frame_count},setpts=N,"
+                f"tmedian=radius={median_radius},"
+                f"scale={out_width}:{out_height}:flags=lanczos,format=yuvj420p[out_final]"
+            )
+        else:
+            mask_width, mask_height = 480, 270
+            mask_sigma = 42
+            peak_count = len(peak_positions)
+            ref_split = (
+                f",split={peak_count}" + "".join(f"[ref{j}]" for j in range(peak_count))
+                if peak_count > 1
+                else "[ref0]"
+            )
+            fg_split = (
+                f"[fg_all]split={peak_count}" + "".join(f"[fgs{j}]" for j in range(peak_count))
+                if peak_count > 1
+                else "[fg_all]null[fgs0]"
+            )
+            hp_split = (
+                f",split={peak_count}" + "".join(f"[hps{j}]" for j in range(peak_count))
+                if peak_count > 1
+                else "[hps0]"
+            )
+
+            parts: list[str] = [
+                f"[0:v]{scale_prefix},trim=end_frame={frame_count},setpts=N,split=3[fg_all][bg_all][hp_src]",
+                f"[bg_all]tmedian=radius={median_radius},setpts=0,split=2[canvas0][bg_for_hp]",
+                f"[bg_for_hp]scale={mask_width}:{mask_height}:flags=area,format=gbrp,gblur=sigma=1.0,split=2[bgr][bgb]",
+                f"[bgb]gblur=sigma={mask_sigma}[bgl]",
+                f"[bgr][bgl]blend=all_mode=grainextract{ref_split}",
+                fg_split,
+                f"[hp_src]scale={mask_width}:{mask_height}:flags=area,format=gbrp,gblur=sigma=1.0,split=2[hpr][hpb]",
+                f"[hpb]gblur=sigma={mask_sigma}[hpl]",
+                f"[hpr][hpl]blend=all_mode=grainextract{hp_split}",
+            ]
+
+            for j, pos in enumerate(peak_positions):
+                parts.extend(
+                    [
+                        f"[fgs{j}]select='eq(n\\,{pos})',setpts=0[fg{j}]",
+                        f"[hps{j}]select='eq(n\\,{pos})',setpts=0[fhp{j}]",
+                        (
+                            f"[fhp{j}][ref{j}]blend=all_mode=difference,"
+                            r"lut='if(gt(val\,14)\,255\,0)',"
+                            r"format=gray,lut='if(gt(val\,24)\,255\,0)',"
+                            "erosion,dilation,dilation,dilation,dilation,"
+                            "drawbox=x=0:y=ih*0.93:w=iw*0.24:h=ih*0.07:color=black:t=fill,"
+                            f"gblur=sigma=2.0,scale={work_width}:{work_height}:flags=bilinear,format=gbrp[mask{j}]"
+                        ),
+                        f"[canvas{j}][fg{j}][mask{j}]maskedmerge[canvas{j + 1}]",
+                    ]
+                )
+
+            parts.append(
+                f"[canvas{peak_count}]scale={out_width}:{out_height}:flags=lanczos,format=yuvj420p[out_final]"
+            )
+            filter_graph = ";".join(parts)
+
+        cmd = [
+            FFMPEG_BIN,
+            "-nostdin",
+            *hw_args,
+            "-skip_frame",
+            "nokey",
+            "-i",
+            str(selected_mp4),
+            "-an",
+            "-sn",
+            "-dn",
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            "[out_final]",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "pipe:1",
+        ]
+        return self._run_summary_ffmpeg(cmd, rel_path, f"chrono-{'gpu' if use_gpu else 'cpu'}")
 
     def _is_client_disconnected(self) -> bool:
         """Non-blocking socket peek to detect if the client aborted while queued."""
@@ -336,7 +1056,27 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         except (AttributeError, ValueError):
             return False
 
+    def _lookup_metadata_duration(self, rel_path: str) -> float | None:
+        meta_file = DATA_DIR / "metadata.json"
+        try:
+            if not meta_file.is_file():
+                return None
+            entries = json.loads(meta_file.read_text(encoding="utf-8"))
+            normalized_key = rel_path.lstrip("/")
+            record = entries.get(normalized_key)
+            if isinstance(record, dict):
+                dur = float(record.get("duration", 0))
+                if dur > 0.0:
+                    return dur
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
     def _probe_duration(self, target_path: Path, rel_path: str) -> float | None:
+        cached_duration = self._lookup_metadata_duration(rel_path)
+        if cached_duration is not None:
+            return cached_duration
+
         cmd = [
             FFPROBE_BIN,
             "-v",
@@ -356,15 +1096,32 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 check=False,
             )
             if proc.returncode != 0 or not proc.stdout:
-                err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+                err_text = self._decode_text(proc.stderr).strip()
                 logger.error("ffprobe failed for %s (exit %d): %s", rel_path, proc.returncode, err_text[-300:])
                 return None
-            return float(proc.stdout.decode("utf-8", errors="replace").strip())
+            return float(self._decode_text(proc.stdout).strip())
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             logger.error("ffprobe duration error for %s: %s", rel_path, exc)
             return None
 
-    def _render_chronophotograph(
+    def _build_indexed_chrono_timestamps(self, target_path: Path, duration: float, sample_count: int = 11) -> list[float]:
+        pinned_ratios = self._load_sidecar_detection_ratios(target_path, duration_hint=duration)
+        if not pinned_ratios:
+            return [duration * (idx + 0.5) / sample_count for idx in range(sample_count)]
+
+        pinned_timestamps = [duration * ratio for ratio in pinned_ratios[:5]]
+        needed_bg = sample_count - len(pinned_timestamps)
+        uniform_candidates = [duration * (idx + 0.5) / 23 for idx in range(23)]
+        far_candidates = [
+            cand
+            for cand in uniform_candidates
+            if all(abs(cand - pinned_ts) >= duration * 0.03 for pinned_ts in pinned_timestamps)
+        ]
+        pool = far_candidates if len(far_candidates) >= needed_bg else uniform_candidates
+        bg_timestamps = [pool[int(len(pool) * idx / needed_bg)] for idx in range(needed_bg)]
+        return sorted(pinned_timestamps + bg_timestamps)
+
+    def _render_indexed_chronophotograph(
         self,
         target_path: Path,
         rel_path: str,
@@ -385,14 +1142,15 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         median_radius = 5
         work_width = max(640, out_width)
         work_height = max(360, out_height)
-        blur_sigma = max(18, round(work_width * 0.028))
+        mask_width, mask_height = 480, 270
+        mask_sigma = 42
 
+        timestamps = self._build_indexed_chrono_timestamps(target_path, duration, sample_count)
         input_args: list[str] = []
         filter_parts: list[str] = []
         bg_concat_inputs: list[str] = []
 
-        for idx in range(sample_count):
-            sample_ts = duration * (idx + 0.5) / sample_count
+        for idx, sample_ts in enumerate(timestamps):
             input_args.extend(
                 [
                     "-noaccurate_seek",
@@ -414,14 +1172,14 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         filter_parts.append(
             f"{''.join(bg_concat_inputs)}concat=n={sample_count}:v=1:a=0,"
             f"tmedian=radius={median_radius},setpts=PTS-STARTPTS,"
-            f"split=2[canvas0][bg_for_hp]"
+            "split=2[canvas0][bg_for_hp]"
         )
 
         ref_outputs = "".join(f"[ref{idx}]" for idx in range(sample_count))
         filter_parts.extend(
             [
-                "[bg_for_hp]format=gray,gblur=sigma=1.2,split=2[bgr][bgb]",
-                f"[bgb]gblur=sigma={blur_sigma}[bgl]",
+                f"[bg_for_hp]scale={mask_width}:{mask_height}:flags=area,format=gbrp,gblur=sigma=1.0,split=2[bgr][bgb]",
+                f"[bgb]gblur=sigma={mask_sigma}[bgl]",
                 f"[bgr][bgl]blend=all_mode=grainextract,split={sample_count}{ref_outputs}",
             ]
         )
@@ -429,15 +1187,16 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         for idx in range(sample_count):
             filter_parts.extend(
                 [
-                    f"[hp_in{idx}]format=gray,gblur=sigma=1.2,split=2[fr{idx}][fb{idx}]",
-                    f"[fb{idx}]gblur=sigma={blur_sigma}[fl{idx}]",
+                    f"[hp_in{idx}]scale={mask_width}:{mask_height}:flags=area,format=gbrp,gblur=sigma=1.0,split=2[fr{idx}][fb{idx}]",
+                    f"[fb{idx}]gblur=sigma={mask_sigma}[fl{idx}]",
                     f"[fr{idx}][fl{idx}]blend=all_mode=grainextract[fhp{idx}]",
                     (
                         f"[fhp{idx}][ref{idx}]blend=all_mode=difference,"
-                        r"lut='if(gt(val\,13)\,255\,0)',"
-                        "erosion,dilation,dilation,dilation,"
+                        r"lut='if(gt(val\,14)\,255\,0)',"
+                        r"format=gray,lut='if(gt(val\,24)\,255\,0)',"
+                        "erosion,dilation,dilation,dilation,dilation,"
                         "drawbox=x=0:y=ih*0.93:w=iw*0.24:h=ih*0.07:color=black:t=fill,"
-                        f"gblur=sigma=2.0,format=gbrp[mask{idx}]"
+                        f"gblur=sigma=2.0,scale={work_width}:{work_height}:flags=bilinear,format=gbrp[mask{idx}]"
                     ),
                     f"[canvas{idx}][fg{idx}][mask{idx}]maskedmerge[canvas{idx + 1}]",
                 ]
@@ -480,7 +1239,34 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         tile_count: int,
         tile_width: int,
         tile_height: int,
+        bundle: Fmp4SliceBundle | None = None,
+        temp_dir: Path | None = None,
     ) -> bytes | None:
+        if bundle is not None and temp_dir is not None and len(bundle.fragments) >= tile_count:
+            strip_mp4 = _write_concat_fmp4(
+                bundle.init_bytes,
+                bundle.fragments[:tile_count],
+                temp_dir / "filmstrip.mp4",
+            )
+            gpu_bytes = self._execute_single_stream_filmstrip(
+                strip_mp4,
+                tile_count,
+                tile_width,
+                tile_height,
+                rel_path,
+                use_gpu=True,
+            )
+            if gpu_bytes is not None:
+                return gpu_bytes
+            return self._execute_single_stream_filmstrip(
+                strip_mp4,
+                tile_count,
+                tile_width,
+                tile_height,
+                rel_path,
+                use_gpu=False,
+            )
+
         input_args: list[str] = []
         filter_parts: list[str] = []
         concat_inputs: list[str] = []
@@ -532,6 +1318,60 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         ]
         return self._run_summary_ffmpeg(cmd, rel_path, "filmstrip")
 
+    def _execute_single_stream_filmstrip(
+        self,
+        strip_mp4: Path,
+        tile_count: int,
+        tile_width: int,
+        tile_height: int,
+        rel_path: str,
+        use_gpu: bool,
+    ) -> bytes | None:
+        if use_gpu:
+            hw_args = [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-extra_hw_frames",
+                "2",
+            ]
+            scale_expr = f"scale_cuda={tile_width}:{tile_height}:format=nv12,hwdownload,format=nv12"
+        else:
+            hw_args = ["-threads", "2"]
+            scale_expr = f"scale={tile_width}:{tile_height}"
+
+        filter_graph = (
+            f"[0:v]{scale_expr},trim=end_frame={tile_count},setpts=N,"
+            f"tile={tile_count}x1:padding=0:margin=0,format=yuvj420p[out]"
+        )
+        cmd = [
+            FFMPEG_BIN,
+            "-nostdin",
+            *hw_args,
+            "-skip_frame",
+            "nokey",
+            "-i",
+            str(strip_mp4),
+            "-an",
+            "-sn",
+            "-dn",
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            "[out]",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "4",
+            "pipe:1",
+        ]
+        return self._run_summary_ffmpeg(cmd, rel_path, f"filmstrip-{'gpu' if use_gpu else 'cpu'}")
+
     def _run_summary_ffmpeg(self, cmd: list[str], rel_path: str, mode: str) -> bytes | None:
         try:
             proc = subprocess.run(
@@ -542,9 +1382,9 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout:
-                return proc.stdout
+                return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
 
-            err_text = proc.stderr.decode("utf-8", errors="replace")
+            err_text = self._decode_text(proc.stderr)
             logger.error(
                 "FFmpeg %s summary failed for %s (exit code %d): %s",
                 mode,
