@@ -2,12 +2,16 @@ import { Application, isHttpError, send } from "@oak/oak";
 import { join } from "@std/path";
 import { CONFIG } from "./src/config.ts";
 import { router } from "./src/router.ts";
+import { cacheSeederService } from "./src/services/cacheSeeder.ts";
+import { libraryService } from "./src/services/library.ts";
 import { statsService } from "./src/services/stats.ts";
 
 console.log("Backend starting...");
 
-// Start GPU stats polling
+// Start background library indexing, GPU stats polling, and idle cache seeder
+libraryService.start();
 statsService.start();
+cacheSeederService.start();
 
 const app = new Application();
 
@@ -32,6 +36,15 @@ app.use(async (ctx, next) => {
     return;
   }
 
+  const pathname = ctx.request.url.pathname;
+  const isSeederBypass =
+    pathname === "/api/events" ||
+    pathname === "/api/cache/seeder" ||
+    ctx.request.headers.get("x-pan-purpose")?.toLowerCase() === "seed";
+  const endUserRequest = isSeederBypass
+    ? null
+    : cacheSeederService.beginUserRequest();
+
   try {
     await next();
   } catch (err: unknown) {
@@ -43,6 +56,8 @@ app.use(async (ctx, next) => {
     ctx.response.body = {
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    endUserRequest?.();
   }
 });
 

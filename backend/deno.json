@@ -6,7 +6,7 @@
     "@std/assert": "jsr:@std/assert@^1.0.0"
   },
   "tasks": {
-    "dev": "deno run --allow-net --allow-read --allow-write --allow-run --watch --allow-env main.ts",
+    "dev": "deno run --allow-net --allow-read --allow-write --allow-run --allow-sys --watch --allow-env main.ts",
     "test": "deno test --allow-read --allow-write --allow-env",
     "lint": "deno lint"
   },

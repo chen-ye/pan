@@ -8,6 +8,7 @@ import { processingService } from "./services/processing.ts";
 import { getDirTree } from "./services/files.ts";
 import { DEFAULT_DETECTION_CATEGORIES, normalizeLegacyFormat } from "./utils.ts";
 import { m3u8Service } from "./services/m3u8.ts";
+import { cacheSeederService } from "./services/cacheSeeder.ts";
 
 export const router = new Router();
 
@@ -545,4 +546,9 @@ router.post("/api/processing/queue", async (ctx) => {
 
 router.delete("/api/processing/queue", (ctx) => {
   ctx.response.body = processingService.clearQueue();
+});
+
+// 11. Cache Seeder Status
+router.get("/api/cache/seeder", (ctx) => {
+  ctx.response.body = cacheSeederService.getStatus();
 });

@@ -163,3 +163,6 @@ test-results/
 # Model weights
 models/*.pt
 models/*.onnx
+
+# Local SQLite library index
+.pan_library.db*

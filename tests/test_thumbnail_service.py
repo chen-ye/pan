@@ -31,6 +31,7 @@ def running_server(mock_data_dir: Path) -> Generator[str, None, None]:
     orig_port = thumb_srv.PORT
     thumb_srv.DATA_DIR = mock_data_dir.resolve()
     thumb_srv.PORT = 0  # Ephemeral port
+    thumb_srv.reset_activity_state()
 
     httpd = thumb_srv.ThreadingHTTPServer(("127.0.0.1", 0), thumb_srv.ThumbnailHandler)
     port = httpd.server_address[1]
@@ -42,6 +43,7 @@ def running_server(mock_data_dir: Path) -> Generator[str, None, None]:
 
     httpd.shutdown()
     httpd.server_close()
+    thumb_srv.reset_activity_state()
     thumb_srv.DATA_DIR = orig_dir
     thumb_srv.PORT = orig_port
 
@@ -51,8 +53,105 @@ def test_health_check(running_server: str) -> None:
     conn.request("GET", "/health")
     resp = conn.getresponse()
     assert resp.status == 200
-    assert resp.read() == b'{"status":"ok"}\n'
+    payload = json.loads(resp.read().decode("utf-8"))
+    assert payload == {
+        "status": "ok",
+        "active_decodes": 0,
+        "active_summaries": 0,
+        "idle_seconds": None,
+    }
     conn.close()
+
+
+def test_health_tracks_user_activity_and_ignores_seed_requests(
+    running_server: str,
+) -> None:
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10FRAME"
+    mock_proc = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with patch("subprocess.run", return_value=mock_proc):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request(
+            "GET",
+            "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=frame&size=320",
+            headers={"X-Pan-Purpose": "seed"},
+        )
+        seed_resp = conn.getresponse()
+        assert seed_resp.status == 200
+        seed_resp.read()
+
+        conn.request("GET", "/health")
+        health_after_seed = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert health_after_seed["active_decodes"] == 0
+        assert health_after_seed["idle_seconds"] is None
+
+        conn.request(
+            "GET",
+            "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=frame&size=320",
+        )
+        user_resp = conn.getresponse()
+        assert user_resp.status == 200
+        user_resp.read()
+
+        conn.request("GET", "/health")
+        health_after_user = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert health_after_user["active_decodes"] == 0
+        assert isinstance(health_after_user["idle_seconds"], float)
+        assert health_after_user["idle_seconds"] >= 0.0
+        conn.close()
+
+
+def test_health_reports_active_summaries_while_in_flight(
+    running_server: str,
+) -> None:
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10BUSY"
+
+    def blocking_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+        if cmd and "ffprobe" in str(cmd[0]):
+            return MagicMock(returncode=0, stdout=b"120.0\n", stderr=b"")
+        started_evt.set()
+        release_evt.wait(timeout=5)
+        return MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    worker_errors: list[Exception] = []
+    worker_status: list[int] = []
+
+    def fire_chrono() -> None:
+        try:
+            conn = http.client.HTTPConnection(running_server)
+            conn.request(
+                "GET",
+                "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320",
+            )
+            resp = conn.getresponse()
+            resp.read()
+            worker_status.append(resp.status)
+            conn.close()
+        except Exception as exc:  # noqa: BLE001
+            worker_errors.append(exc)
+
+    with patch("subprocess.run", side_effect=blocking_run):
+        thread = threading.Thread(target=fire_chrono, daemon=True)
+        thread.start()
+        assert started_evt.wait(timeout=3)
+
+        health_conn = http.client.HTTPConnection(running_server)
+        health_conn.request("GET", "/health")
+        in_flight = json.loads(health_conn.getresponse().read().decode("utf-8"))
+        assert in_flight["active_summaries"] == 1
+        assert isinstance(in_flight["idle_seconds"], float)
+
+        release_evt.set()
+        thread.join(timeout=3)
+        assert not worker_errors
+        assert worker_status == [200]
+
+        health_conn.request("GET", "/health")
+        after_done = json.loads(health_conn.getresponse().read().decode("utf-8"))
+        assert after_done["active_summaries"] == 0
+        health_conn.close()
 
 
 def test_missing_path(running_server: str) -> None:
@@ -259,7 +358,7 @@ def _build_synthetic_fmp4(fragment_count: int = 12) -> bytes:
     return bytes(stream)
 
 
-def test_chrono_mode_fmp4_slices_fragments_without_ffprobe(
+def test_chrono_mode_fmp4_scans_full_clip_and_slices_winning_gops_without_ffprobe(
     running_server: str,
     mock_data_dir: Path,
 ) -> None:
@@ -268,32 +367,29 @@ def test_chrono_mode_fmp4_slices_fragments_without_ffprobe(
     fmp4_file.write_bytes(_build_synthetic_fmp4(24))
 
     fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10FMP4CHRONO"
-    inspected_streams: list[bytes] = []
+    pass2_streams: list[bytes] = []
     recorded_cmds: list[list[str]] = []
 
     def fake_ffmpeg_run(cmd: list[str], **_kwargs: object) -> MagicMock:
         recorded_cmds.append(cmd)
+        filter_graph = cmd[cmd.index("-filter_complex") + 1] if "-filter_complex" in cmd else ""
+        if "signalstats" in filter_graph:
+            # Pass 1: score all 24 keyframes directly on the clip (peaks at frames 5 and 18)
+            lines: list[str] = []
+            for frame_idx in range(24):
+                score = 9.5 if frame_idx == 5 else (4.2 if frame_idx == 18 else 0.25)
+                lines.append(f"frame:{frame_idx} pts:{frame_idx} pts_time:{float(frame_idx):.3f}")
+                lines.append(f"lavfi.signalstats.YAVG={score:.4f}")
+            return MagicMock(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
+
         if "-i" in cmd:
             in_path = Path(cmd[cmd.index("-i") + 1])
             if in_path.is_file():
-                inspected_streams.append(in_path.read_bytes())
-
-        filter_graph = cmd[cmd.index("-filter_complex") + 1] if "-filter_complex" in cmd else ""
-        if "signalstats" in filter_graph:
-            # Pass 1: emit 16 YAVG scores with strong motion peaks at frames 5 and 12
-            lines: list[str] = []
-            for frame_idx in range(16):
-                score = 9.5 if frame_idx == 5 else (4.2 if frame_idx == 12 else 0.25)
-                lines.append(f"frame:{frame_idx} pts:{frame_idx} pts_time:{frame_idx}")
-                lines.append(f"lavfi.signalstats.YAVG={score:.4f}")
-            stdout_payload: str | bytes = "\n".join(lines) + "\n"
-            return MagicMock(returncode=0, stdout=stdout_payload, stderr="")
-
+                pass2_streams.append(in_path.read_bytes())
         return MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch.object(thumb_srv, "FMP4_SLICE_WINDOW_BYTES", 16384, create=True),
         patch("subprocess.run", side_effect=fake_ffmpeg_run) as mock_run,
     ):
         conn = http.client.HTTPConnection(running_server)
@@ -301,14 +397,18 @@ def test_chrono_mode_fmp4_slices_fragments_without_ffprobe(
         resp = conn.getresponse()
         assert resp.status == 200
         assert resp.read() == fake_jpeg
-        # Pass 1 (GPU motion scan) + Pass 2 (GPU chronophoto composite); ffprobe completely bypassed!
+        # Pass 1 (full-clip GPU motion scan) + Pass 2 (11-GOP GPU composite); ffprobe bypassed!
         assert mock_run.call_count == 2
 
         pass1_cmd, pass2_cmd = recorded_cmds[0], recorded_cmds[1]
         assert pass1_cmd.count("-i") == 1
+        assert Path(pass1_cmd[pass1_cmd.index("-i") + 1]) == fmp4_file.resolve()
+        assert "-skip_frame" in pass1_cmd and "nokey" in pass1_cmd
         assert "-hwaccel" in pass1_cmd and "cuda" in pass1_cmd
-        assert "scale_cuda=320:180" in pass1_cmd[pass1_cmd.index("-filter_complex") + 1]
-        assert "signalstats" in pass1_cmd[pass1_cmd.index("-filter_complex") + 1]
+        pass1_filter = pass1_cmd[pass1_cmd.index("-filter_complex") + 1]
+        assert "scale_cuda=320:180" in pass1_filter
+        assert "tmedian=radius=" in pass1_filter
+        assert "signalstats" in pass1_filter
 
         assert pass2_cmd.count("-i") == 1
         assert "-hwaccel" in pass2_cmd and "cuda" in pass2_cmd
@@ -319,8 +419,9 @@ def test_chrono_mode_fmp4_slices_fragments_without_ffprobe(
         # Only the 2 active motion peaks should be maskedmerged, not all 11 frames
         assert pass2_filter.count("maskedmerge") == 2
 
-        # Verify patched tfhd base_data_offset and monotonic mfhd sequence inside concatenated stream
-        concat_stream = inspected_streams[0]
+        # Verify patched tfhd base_data_offset and monotonic mfhd sequence inside Pass-2 selected.mp4
+        concat_stream = pass2_streams[0]
+        assert concat_stream.count(b"moof") == 11
         ftyp_sz = struct.unpack_from(">I", concat_stream, 0)[0]
         moov_sz = struct.unpack_from(">I", concat_stream, ftyp_sz)[0]
         init_end = ftyp_sz + moov_sz
@@ -334,11 +435,73 @@ def test_chrono_mode_fmp4_slices_fragments_without_ffprobe(
         conn.close()
 
 
-def test_compute_fmp4_seek_count_scales_with_clip_size() -> None:
-    small_30s = 30 * 1024 * 1024
-    long_16m = 977 * 1024 * 1024
-    assert thumb_srv._compute_fmp4_seek_count(small_30s) == 11
-    assert thumb_srv._compute_fmp4_seek_count(long_16m) >= 32
+def test_compute_scan_radius_scales_with_clip_size() -> None:
+    assert thumb_srv._compute_scan_radius(8 * 1024 * 1024) == 2
+    assert thumb_srv._compute_scan_radius(28 * 1024 * 1024) == 7
+    assert thumb_srv._compute_scan_radius(60 * 1024 * 1024) == 15
+    assert thumb_srv._compute_scan_radius(977 * 1024 * 1024) == 15
+
+
+def test_extract_fmp4_fragments_by_index_and_sidecar_pinning(
+    running_server: str,
+    mock_data_dir: Path,
+) -> None:
+    fmp4_rel = "Backyard/2025/08/11/pinned_fmp4.mp4"
+    fmp4_file = mock_data_dir / fmp4_rel
+    fmp4_file.write_bytes(_build_synthetic_fmp4(20))
+    sidecar = mock_data_dir / f"{fmp4_rel}.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "images": [
+                    {
+                        "frame_rate": 12.0,
+                        "total_frames": 240,
+                        "detections": [
+                            {"category": "1", "conf": 0.95, "timestamp": 17.0, "bbox": [0.1, 0.2, 0.2, 0.2]},
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True):
+        bundle = thumb_srv._extract_fmp4_fragments_by_index(fmp4_file, [2, 17], expected_total=20)
+    assert bundle is not None
+    assert len(bundle.fragments) == 2
+    assert bundle.fragments[0].orig_moof_offset < bundle.fragments[1].orig_moof_offset
+
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10PINFMP4"
+    pass2_payloads: list[bytes] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+        fg = cmd[cmd.index("-filter_complex") + 1] if "-filter_complex" in cmd else ""
+        if "signalstats" in fg:
+            lines = "\n".join(
+                f"frame:{idx} pts:{idx} pts_time:{float(idx):.3f}\nlavfi.signalstats.YAVG=0.2000"
+                for idx in range(20)
+            )
+            return MagicMock(returncode=0, stdout=lines + "\n", stderr="")
+        if "-i" in cmd:
+            in_path = Path(cmd[cmd.index("-i") + 1])
+            if in_path.is_file():
+                pass2_payloads.append(in_path.read_bytes())
+        return MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with (
+        patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
+        patch("subprocess.run", side_effect=fake_run),
+    ):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=320")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.read() == fake_jpeg
+        # Fragment 18 (1-based fill byte 18 inside synthetic mdat for 0-based index 17) must be included
+        assert bytes([18]) * 64 in pass2_payloads[0]
+        conn.close()
 
 
 def test_select_chrono_frames_preserves_majority_background_and_orders_peaks() -> None:
@@ -377,8 +540,8 @@ def test_chrono_mode_fmp4_gpu_failure_falls_back_to_cpu(
 
     gpu_err = MagicMock(returncode=1, stdout="", stderr="CUDA initialization failed")
     pass1_cpu_out = "\n".join(
-        f"frame:{idx} pts:{idx}\nlavfi.signalstats.YAVG={5.0 if idx == 4 else 0.25}"
-        for idx in range(12)
+        f"frame:{idx} pts:{idx} pts_time:{float(idx):.3f}\nlavfi.signalstats.YAVG={5.0 if idx == 4 else 0.25}"
+        for idx in range(20)
     )
     pass1_cpu_ok = MagicMock(returncode=0, stdout=pass1_cpu_out, stderr="")
     pass2_gpu_err = MagicMock(returncode=1, stdout=b"", stderr=b"CUDA error")
@@ -386,7 +549,6 @@ def test_chrono_mode_fmp4_gpu_failure_falls_back_to_cpu(
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch.object(thumb_srv, "FMP4_SLICE_WINDOW_BYTES", 16384, create=True),
         patch(
             "subprocess.run",
             side_effect=[gpu_err, pass1_cpu_ok, pass2_gpu_err, pass2_cpu_ok],
@@ -488,4 +650,40 @@ def test_probe_duration_reads_shared_metadata_json_before_ffprobe(
         assert resp.read() == fake_jpeg
         # metadata.json satisfied duration lookup so ffprobe was not spawned
         assert mock_run.call_count == 1
+        conn.close()
+
+
+def test_chrono_mode_fmp4_pass2_empty_falls_back_to_indexed_chrono(
+    running_server: str,
+    mock_data_dir: Path,
+) -> None:
+    fmp4_rel = "Backyard/2025/08/11/corrupt_slice.mp4"
+    (mock_data_dir / fmp4_rel).write_bytes(_build_synthetic_fmp4(20))
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10INDEXEDFALLBACK"
+
+    pass1_out = "\n".join(
+        f"frame:{idx} pts:{idx}\nlavfi.signalstats.YAVG=0.2500"
+        for idx in range(20)
+    )
+    pass1_ok = MagicMock(returncode=0, stdout=pass1_out, stderr="")
+    pass2_gpu_empty = MagicMock(returncode=0, stdout=b"", stderr=b"")
+    pass2_cpu_empty = MagicMock(returncode=0, stdout=b"", stderr=b"")
+    probe_ok = MagicMock(returncode=0, stdout=b"120.0\n", stderr=b"")
+    indexed_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with (
+        patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
+        patch(
+            "subprocess.run",
+            side_effect=[pass1_ok, pass2_gpu_empty, pass2_cpu_empty, probe_ok, indexed_ok],
+        ) as mock_run,
+    ):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=320")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.read() == fake_jpeg
+        assert mock_run.call_count == 5
+        indexed_cmd = mock_run.call_args_list[4][0][0]
+        assert indexed_cmd.count("-i") == 11
         conn.close()

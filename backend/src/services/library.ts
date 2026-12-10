@@ -3,33 +3,97 @@ import { dirname, extname, join, relative } from "@std/path";
 import { CONFIG } from "../config.ts";
 import { normalizeLegacyFormat, Detection, DEFAULT_DETECTION_CATEGORIES } from "../utils.ts";
 import { sseService } from "./sse.ts";
+import { LibraryStore, type VideoEntry, type VideoState } from "./libraryStore.ts";
 
-export type VideoState = "unprocessed" | "candidate" | "blank" | "detected" | "annotated";
+export type { VideoEntry, VideoState };
 
-export interface VideoEntry {
-  path: string;
-  name: string;
-  fullPath: string;
-  size: number;
-  mtime: number;
-  duration?: number;
-  processed?: boolean;
-  state?: VideoState;
-  stride?: number;
-  classifications?: string[];
-}
-
-const CACHE_FILE = ".pan_library_cache.json";
+const LEGACY_CACHE_FILE = ".pan_library_cache.json";
 
 export class LibraryService {
   private library: VideoEntry[] = [];
-  private cache: Map<string, VideoEntry> = new Map();
-  private saveTimeout: ReturnType<typeof setTimeout> | undefined;
+  private byPath: Map<string, VideoEntry> = new Map();
+  private store: LibraryStore | null = null;
+  private readonly dbPath: string;
+  private ready = false;
+  private refreshing = false;
+  private started = false;
+  private revision = 0;
+  private revisionListeners = new Set<() => void>();
 
-  constructor() {
-    // Initial refresh
-    // Load cache first, then refresh
-    this.loadCache().then(() => this.refresh());
+  constructor(options: { dbPath?: string; autoStart?: boolean } = {}) {
+    this.dbPath = options.dbPath ?? CONFIG.LIBRARY_DB_PATH;
+    if (options.autoStart) {
+      this.start();
+    }
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.initialize();
+  }
+
+  private async initialize() {
+    const store = this.getStore();
+    try {
+      const migrated = await store.bootstrapFromLegacyJson(join(CONFIG.DATA_DIR, LEGACY_CACHE_FILE));
+      if (migrated > 0) {
+        console.log(`Bootstrapped ${migrated} library entries from legacy JSON into SQLite.`);
+      }
+    } catch (err) {
+      console.error("Failed to bootstrap legacy JSON cache into SQLite:", err);
+    }
+    await this.refresh();
+  }
+
+  private getStore(): LibraryStore {
+    if (!this.store) {
+      this.store = new LibraryStore(this.dbPath);
+    }
+    return this.store;
+  }
+
+  isReady(): boolean {
+    return this.ready && !this.refreshing;
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  onRevisionChange(listener: () => void): () => void {
+    this.revisionListeners.add(listener);
+    return () => {
+      this.revisionListeners.delete(listener);
+    };
+  }
+
+  private bumpRevision() {
+    this.revision += 1;
+    for (const listener of this.revisionListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error("Revision listener error:", err);
+      }
+    }
+  }
+
+  getKnownBlanksBySize(): VideoEntry[] {
+    return this.getStore().getKnownBlanksBySize();
+  }
+
+  getUnenrichedBySize(): VideoEntry[] {
+    return this.getStore().getUnenrichedBySize();
+  }
+
+  getTier2BySize(): VideoEntry[] {
+    return this.getStore().getTier2BySize();
+  }
+
+  close() {
+    this.store?.close();
+    this.store = null;
   }
 
   private isVideo(filename: string) {
@@ -39,73 +103,82 @@ export class LibraryService {
 
   async refresh() {
     console.log("Refreshing video library...");
-    const tempLib: VideoEntry[] = [];
-
-    // 1. Collect all video files first
-    const entries: { path: string; name: string }[] = [];
+    this.refreshing = true;
     try {
-        for await (const entry of walk(CONFIG.DATA_DIR)) {
-            if (entry.isFile && this.isVideo(entry.name)) {
-                entries.push({
-                    path: entry.path,
-                    name: entry.name
-                });
-            }
-        }
-    } catch(e) {
-        console.error("Error walking directory", e);
-        return;
+      const store = this.getStore();
+      const cachedMap = store.loadAll();
+      const tempLib: VideoEntry[] = [];
+
+      // 1. Collect all video files first
+      const entries: { path: string; name: string }[] = [];
+      try {
+          for await (const entry of walk(CONFIG.DATA_DIR)) {
+              if (entry.isFile && this.isVideo(entry.name)) {
+                  entries.push({
+                      path: entry.path,
+                      name: entry.name
+                  });
+              }
+          }
+      } catch(e) {
+          console.error("Error walking directory", e);
+          return;
+      }
+
+      console.log(`Found ${entries.length} video files. Processing metadata...`);
+
+      // 2. Process metadata - FAST SCAN ONLY, no JSON reading
+      for (const entry of entries) {
+           const relPath = relative(CONFIG.DATA_DIR, entry.path);
+           let metadata: Partial<VideoEntry> = {};
+
+           // Helper to reuse cache if mtime matches
+           const cached = cachedMap.get(relPath) ?? this.byPath.get(relPath);
+           try {
+               const info = await Deno.stat(entry.path);
+               const mtime = info.mtime?.getTime() || 0;
+
+               if (cached && cached.mtime === mtime && cached.processed !== undefined && cached.state !== undefined) {
+                   // Reuse cache
+                   metadata = {
+                       duration: cached.duration,
+                       processed: cached.processed,
+                       state: cached.state,
+                       stride: cached.stride,
+                       classifications: cached.classifications
+                   };
+               }
+
+               tempLib.push({
+                 path: relPath,
+                 name: entry.name,
+                 fullPath: entry.path,
+                 size: info.size,
+                 mtime: mtime,
+                 ...metadata
+               });
+           } catch {
+               // Skip if stat fails
+           }
+      }
+
+      // Default sort by name
+      tempLib.sort((a, b) => a.name.localeCompare(b.name));
+      this.library = tempLib;
+      this.byPath.clear();
+      for (const video of this.library) {
+          this.byPath.set(video.path, video);
+      }
+
+      store.syncLibrary(this.library);
+      this.ready = true;
+      this.bumpRevision();
+
+      console.log(`Library refreshed. ${this.library.length} videos found.`);
+      sseService.notifyUpdate();
+    } finally {
+      this.refreshing = false;
     }
-
-    console.log(`Found ${entries.length} video files. Processing metadata...`);
-
-    // 2. Process metadata - FAST SCAN ONLY, no JSON reading
-    for (const entry of entries) { // Revert to simple loop
-         const relPath = relative(CONFIG.DATA_DIR, entry.path);
-         let metadata: Partial<VideoEntry> = {};
-
-         // Helper to reuse cache if mtime matches
-         const cached = this.cache.get(relPath);
-         try {
-             const info = await Deno.stat(entry.path);
-             const mtime = info.mtime?.getTime() || 0;
-
-             if (cached && cached.mtime === mtime && cached.processed !== undefined && cached.state !== undefined) {
-                 // Reuse cache
-                 metadata = {
-                     processed: cached.processed,
-                     state: cached.state,
-                     stride: cached.stride,
-                     classifications: cached.classifications
-                 };
-             }
-
-             tempLib.push({
-               path: relPath,
-               name: entry.name,
-               fullPath: entry.path,
-               size: info.size,
-               mtime: mtime,
-               ...metadata
-             });
-         } catch {
-             // Skip if stat fails
-         }
-    }
-
-    // Default sort by name
-    tempLib.sort((a, b) => a.name.localeCompare(b.name));
-    this.library = tempLib;
-
-    // Update cache map with current library state
-    this.cache.clear();
-    for (const v of this.library) {
-        this.cache.set(v.path, v);
-    }
-    this.saveCache();
-
-    console.log(`Library refreshed. ${this.library.length} videos found.`);
-    sseService.notifyUpdate();
   }
 
   async enrichEntry(entry: VideoEntry) {
@@ -205,45 +278,15 @@ export class LibraryService {
       entry.stride = stride;
       entry.classifications = classifications;
 
-      // Update cache map and trigger save
-      this.cache.set(entry.path, entry);
-      this.debouncedSaveCache();
-  }
-
-  private async loadCache() {
-      try {
-          const cachePath = join(CONFIG.DATA_DIR, CACHE_FILE);
-          const text = await Deno.readTextFile(cachePath);
-          const data = JSON.parse(text) as VideoEntry[];
-          this.cache = new Map(data.map(v => {
-              if (Array.isArray(v.classifications)) {
-                  v.classifications = v.classifications.map((c: unknown) => {
-                      const str = String(c);
-                      return DEFAULT_DETECTION_CATEGORIES[str] || str;
-                  });
-              }
-              return [v.path, v];
-          }));
-          console.log(`Cache loaded. ${this.cache.size} entries.`);
-      } catch {
-          console.log("No existing cache file found or failed to load.");
+      const canonical = this.byPath.get(entry.path);
+      if (canonical && canonical !== entry) {
+          canonical.processed = processed;
+          canonical.state = state;
+          canonical.stride = stride;
+          canonical.classifications = classifications;
       }
-  }
 
-  private debouncedSaveCache() {
-      if (this.saveTimeout) clearTimeout(this.saveTimeout);
-      this.saveTimeout = setTimeout(() => this.saveCache(), 2000);
-  }
-
-  private async saveCache() {
-      try {
-          const cachePath = join(CONFIG.DATA_DIR, CACHE_FILE);
-          // Convert map values to array for JSON
-          const data = Array.from(this.cache.values());
-          await Deno.writeTextFile(cachePath, JSON.stringify(data));
-      } catch (e) {
-          console.error("Failed to save cache:", e);
-      }
+      this.getStore().upsertEntry(entry);
   }
 
   getVideos() {
@@ -252,7 +295,7 @@ export class LibraryService {
 
   async getVideo(relPath: string): Promise<VideoEntry | null> {
     if (relPath.includes("..")) return null;
-    let entry = this.library.find((v) => v.path === relPath) || this.cache.get(relPath);
+    let entry = this.byPath.get(relPath) || this.library.find((v) => v.path === relPath);
     if (!entry) {
       const fullPath = join(CONFIG.DATA_DIR, relPath);
       try {
@@ -266,6 +309,7 @@ export class LibraryService {
             mtime: info.mtime?.getTime() || 0,
           };
           this.library.push(entry);
+          this.byPath.set(entry.path, entry);
         }
       } catch {
         return null;
@@ -291,6 +335,9 @@ export class LibraryService {
     } catch { /* m3u8 may not exist */ }
 
     this.library = this.library.filter((v) => v.path !== relPath);
+    this.byPath.delete(relPath);
+    this.getStore().deletePath(relPath);
+    this.bumpRevision();
   }
 
   async moveVideo(relPath: string): Promise<string> {
@@ -319,6 +366,9 @@ export class LibraryService {
     } catch { /* m3u8 may not exist */ }
 
     this.library = this.library.filter((v) => v.path !== relPath);
+    this.byPath.delete(relPath);
+    this.getStore().deletePath(relPath);
+    this.bumpRevision();
     return destRelPath;
   }
 }

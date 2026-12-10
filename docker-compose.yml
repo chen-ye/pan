@@ -7,14 +7,20 @@ services:
     volumes:
       - .:/app
       - nvr_data:/data
+      - app_data:/var/lib/pan
+      - thumbnail_cache:/var/cache/nginx/thumbnails:ro
       - /app/frontend/node_modules
       - /app/frontend/dist
-    command: deno run --allow-net --allow-read --allow-write --allow-run --watch --allow-env backend/main.ts
+    command: deno run --allow-net --allow-read --allow-write --allow-run --allow-sys --watch --allow-env backend/main.ts
     ports:
       - "8000:8000"
     environment:
       - DATA_DIR=/data
       - WORKER_URL=http://worker:5000
+      - LIBRARY_DB_PATH=/var/lib/pan/library.db
+      - NGINX_URL=http://nginx
+      - THUMBNAIL_URL=http://thumbnail:8080
+      - THUMBNAIL_CACHE_DIR=/var/cache/nginx/thumbnails
     restart: unless-stopped
 
   frontend:
@@ -106,6 +112,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  app_data:
   thumbnail_cache:
   nvr_data:
     driver: rclone

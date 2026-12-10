@@ -672,10 +672,12 @@ export class CoalescingFragmentSession {
     }
 
     const isInitSegment = context.frag?.sn === "initSegment";
-    let resolveInitTimescale: ((timescale: number) => void) | null = null;
+    const initResolver: { resolve: ((timescale: number) => void) | null } = {
+      resolve: null,
+    };
     if (isInitSegment) {
       this.initTimescalePromise = new Promise<number>((resolve) => {
-        resolveInitTimescale = resolve;
+        initResolver.resolve = resolve;
       });
     }
 
@@ -697,8 +699,8 @@ export class CoalescingFragmentSession {
         );
         if (boxTag === "ftyp" || boxTag === "moov") {
           this.timescale = extractTimescale(rawBytes);
-          resolveInitTimescale?.(this.timescale);
-          resolveInitTimescale = null;
+          initResolver.resolve?.(this.timescale);
+          initResolver.resolve = null;
           return {
             buffer: rawBuffer,
             statusCode: response.status,
@@ -720,17 +722,16 @@ export class CoalescingFragmentSession {
         }
       }
 
-      resolveInitTimescale?.(this.timescale);
-      resolveInitTimescale = null;
+      initResolver.resolve?.(this.timescale);
+      initResolver.resolve = null;
       return {
         buffer: rawBuffer,
         statusCode: response.status,
         url: response.url || context.url,
       };
     } finally {
-      if (resolveInitTimescale) {
-        (resolveInitTimescale as (timescale: number) => void)(this.timescale);
-      }
+      initResolver.resolve?.(this.timescale);
+      initResolver.resolve = null;
     }
   }
 
