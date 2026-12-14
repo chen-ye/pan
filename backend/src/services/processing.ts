@@ -1,6 +1,7 @@
 import { CONFIG } from "../config.ts";
 import { sseService } from "./sse.ts";
 import { m3u8Service } from "./m3u8.ts";
+import { libraryService } from "./library.ts";
 
 interface ProcessingJob {
   path: string;
@@ -162,6 +163,11 @@ class ProcessingService {
         }
       }
 
+      try {
+        await libraryService.reEnrich(path);
+      } catch (err) {
+        console.warn(`Failed to re-enrich ${path} after processing:`, err);
+      }
       sseService.broadcastEvent("video_processed", { path });
       // Proactively pre-generate .m3u8 sidecar for instant playback
       m3u8Service.getOrGenerateSidecar(path).catch((err) => {

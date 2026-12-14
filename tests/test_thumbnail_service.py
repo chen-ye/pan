@@ -687,3 +687,51 @@ def test_chrono_mode_fmp4_pass2_empty_falls_back_to_indexed_chrono(
         indexed_cmd = mock_run.call_args_list[4][0][0]
         assert indexed_cmd.count("-i") == 11
         conn.close()
+
+
+def test_chrono_mode_uses_15_frames_for_detail_and_11_for_sidebar(
+    running_server: str,
+    mock_data_dir: Path,
+) -> None:
+    fmp4_rel = "Backyard/2025/08/11/detail_budget.mp4"
+    (mock_data_dir / fmp4_rel).write_bytes(_build_synthetic_fmp4(30))
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10BUDGET"
+
+    # 7 distinct separated peaks inside 30 frames
+    peak_indices = {2, 6, 10, 14, 18, 22, 26}
+    pass1_out = "\n".join(
+        f"frame:{idx} pts:{idx}\nlavfi.signalstats.YAVG={12.0 if idx in peak_indices else 0.25}"
+        for idx in range(30)
+    )
+    pass1_ok = MagicMock(returncode=0, stdout=pass1_out, stderr="")
+    pass2_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with (
+        patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
+        patch(
+            "subprocess.run",
+            side_effect=[pass1_ok, pass2_ok, pass1_ok, pass2_ok],
+        ) as mock_run,
+    ):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=1280")
+        resp_detail = conn.getresponse()
+        assert resp_detail.status == 200
+        assert resp_detail.read() == fake_jpeg
+
+        conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=320")
+        resp_sidebar = conn.getresponse()
+        assert resp_sidebar.status == 200
+        assert resp_sidebar.read() == fake_jpeg
+        conn.close()
+
+        assert mock_run.call_count == 4
+        detail_cmd = mock_run.call_args_list[1][0][0]
+        detail_fg = detail_cmd[detail_cmd.index("-filter_complex") + 1]
+        assert "trim=end_frame=15" in detail_fg
+        assert "tmedian=radius=7" in detail_fg
+
+        sidebar_cmd = mock_run.call_args_list[3][0][0]
+        sidebar_fg = sidebar_cmd[sidebar_cmd.index("-filter_complex") + 1]
+        assert "trim=end_frame=11" in sidebar_fg
+        assert "tmedian=radius=5" in sidebar_fg

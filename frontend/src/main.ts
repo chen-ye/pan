@@ -3,6 +3,7 @@ import { html, SignalWatcher } from "@lit-labs/signals";
 import { State } from "./state.ts";
 import { setBasePath } from "@shoelace-style/shoelace/dist/utilities/base-path.js";
 import "@shoelace-style/shoelace/dist/components/button/button.js";
+import "@shoelace-style/shoelace/dist/components/icon/icon.js";
 import "./components/filter-panel.ts";
 import "./components/video-list.ts";
 import "./components/filter-panel.ts";
@@ -10,6 +11,8 @@ import "./components/video-list.ts";
 import "./components/video-detail.ts";
 import "./components/queue-dialog.ts";
 import type { QueueDialog } from "./components/queue-dialog.ts";
+import "./components/cache-status-dialog.ts";
+import type { CacheStatusDialog } from "./components/cache-status-dialog.ts";
 import "@shoelace-style/shoelace/dist/components/split-panel/split-panel.js";
 
 setBasePath("/shoelace");
@@ -85,6 +88,13 @@ class AppRoot extends SignalWatcher(LitElement) {
   openQueue() {
       const dialog = this.shadowRoot?.querySelector('queue-dialog') as QueueDialog;
       if (dialog) dialog.show();
+  }
+
+  openCacheStatus() {
+    const dialog = this.shadowRoot?.querySelector(
+      "cache-status-dialog",
+    ) as CacheStatusDialog | null;
+    if (dialog) dialog.show();
   }
 
   override disconnectedCallback() {
@@ -223,7 +233,7 @@ class AppRoot extends SignalWatcher(LitElement) {
         font-size: 1rem;
       }
 
-      .header-actions sl-button {
+      .header-actions .external-link-btn {
         display: none;
       }
       .mobile-filter-btn {
@@ -320,6 +330,15 @@ class AppRoot extends SignalWatcher(LitElement) {
           <sl-button
             size="small"
             variant="neutral"
+            @click="${() => this.openCacheStatus()}"
+          >
+            <sl-icon slot="prefix" name="hdd"></sl-icon>
+            Cache
+          </sl-button>
+          <sl-button
+            class="external-link-btn"
+            size="small"
+            variant="neutral"
             href="https://github.com/microsoft/CameraTraps"
             target="_blank"
           >MegaDetector</sl-button>
@@ -329,6 +348,7 @@ class AppRoot extends SignalWatcher(LitElement) {
 
 
       <queue-dialog .state="${this.state}"></queue-dialog>
+      <cache-status-dialog></cache-status-dialog>
 
       <!-- Mobile Filter Drawer -->
       <div class="filter-overlay ${this.state.showFilters.get()

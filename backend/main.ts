@@ -39,7 +39,8 @@ app.use(async (ctx, next) => {
   const pathname = ctx.request.url.pathname;
   const isSeederBypass =
     pathname === "/api/events" ||
-    pathname === "/api/cache/seeder" ||
+    pathname.startsWith("/api/cache/seeder") ||
+    pathname === "/api/library/refresh" ||
     ctx.request.headers.get("x-pan-purpose")?.toLowerCase() === "seed";
   const endUserRequest = isSeederBypass
     ? null

@@ -87,3 +87,66 @@ export interface GpuStats {
   utilization?: number;
   error?: string;
 }
+
+export type SeederStatusState =
+  | "disabled"
+  | "idle"
+  | "seeding"
+  | "paused"
+  | "full"
+  | "complete"
+  | "unavailable";
+
+export type SeederPauseReason =
+  | "manual"
+  | "library_refreshing"
+  | "user_activity"
+  | "processing"
+  | "gpu_busy"
+  | "thumbnail_busy"
+  | "cache_cap"
+  | "low_disk"
+  | "unavailable";
+
+export interface CacheCoverageStats {
+  totalVideos: number;
+  totalCached: number;
+  knownBlanks: number;
+  blanksCached: number;
+  unenrichedCount: number;
+  tier2Total: number;
+  tier2Cached: number;
+  measuredAt: number;
+}
+
+export interface LibraryIndexStatus {
+  ready: boolean;
+  refreshing: boolean;
+  totalVideos: number;
+  knownBlanks: number;
+  unenrichedCount: number;
+  byState: Record<VideoState | "unenriched", number>;
+  lastRefreshAt: number | null;
+  lastRefreshDurationMs: number | null;
+  lastRefreshError: string | null;
+  refreshIntervalSeconds: number;
+}
+
+export interface CacheStatusResponse {
+  enabled: boolean;
+  status: SeederStatusState;
+  manualPaused: boolean;
+  pauseReason: SeederPauseReason | null;
+  idleSecondsRemaining: number | null;
+  idleThresholdSeconds: number;
+  seededCount: number;
+  failedCount: number;
+  cacheBytes: number;
+  maxCacheBytes: number;
+  freeDiskBytes: number | null;
+  minFreeDiskBytes: number;
+  currentPath: string | null;
+  lastError: string | null;
+  coverage?: CacheCoverageStats;
+  index?: LibraryIndexStatus;
+}

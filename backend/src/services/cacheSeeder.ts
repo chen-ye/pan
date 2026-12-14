@@ -28,14 +28,41 @@ export type SeederStatusState =
   | "complete"
   | "unavailable";
 
+export type SeederPauseReason =
+  | "manual"
+  | "library_refreshing"
+  | "user_activity"
+  | "processing"
+  | "gpu_busy"
+  | "thumbnail_busy"
+  | "cache_cap"
+  | "low_disk"
+  | "unavailable";
+
+export interface CacheCoverageStats {
+  totalVideos: number;
+  totalCached: number;
+  knownBlanks: number;
+  blanksCached: number;
+  unenrichedCount: number;
+  tier2Total: number;
+  tier2Cached: number;
+  measuredAt: number;
+}
+
 export interface SeederStatusSnapshot {
   enabled: boolean;
   status: SeederStatusState;
+  manualPaused: boolean;
+  pauseReason: SeederPauseReason | null;
+  idleSecondsRemaining: number | null;
+  idleThresholdSeconds: number;
   seededCount: number;
   failedCount: number;
   cacheBytes: number;
   maxCacheBytes: number;
   freeDiskBytes: number | null;
+  minFreeDiskBytes: number;
   currentPath: string | null;
   lastError: string | null;
 }
@@ -82,6 +109,7 @@ export interface CacheSeederDeps {
     options: { fullWalk: boolean },
   ) => Promise<SpaceSnapshot>;
   isCachedFn: (cacheDir: string, videoPath: string) => Promise<boolean>;
+  listCachedHashesFn: (cacheDir: string) => Promise<Set<string>>;
   nowFn: () => number;
   sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -102,6 +130,9 @@ const GPU_STATS_STALE_MS = 30 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 150 * 1000;
 const DEFAULT_FAILURE_COOLDOWN_MS = 60 * 60 * 1000;
 const HEALTH_TIMEOUT_MS = 5 * 1000;
+const COVERAGE_MIN_THROTTLE_MS = 10 * 1000;
+const COVERAGE_TTL_MS = 15 * 1000;
+const MD5_HEX_REGEX = /^[0-9a-f]{32}$/i;
 
 export function buildChronoCacheKey(videoPath: string): string {
   return `/thumbnail/?mode=chrono&path=${encodeURIComponent(videoPath)}&size=320`;
@@ -110,6 +141,31 @@ export function buildChronoCacheKey(videoPath: string): string {
 export function getNginxCacheFilePath(cacheDir: string, cacheKey: string): string {
   const hash = createHash("md5").update(cacheKey).digest("hex");
   return join(cacheDir, hash.slice(-1), hash.slice(-3, -1), hash);
+}
+
+/** Walks the Nginx levels=1:2 cache directory using readdir only (no stat calls). */
+export async function collectCachedHashes(cacheDir: string): Promise<Set<string>> {
+  const hashes = new Set<string>();
+  const pendingDirs: string[] = [cacheDir];
+
+  while (pendingDirs.length > 0) {
+    const currentDir = pendingDirs.pop()!;
+    try {
+      for await (const entry of Deno.readDir(currentDir)) {
+        if (entry.isDirectory) {
+          pendingDirs.push(join(currentDir, entry.name));
+        } else if (entry.isFile && MD5_HEX_REGEX.test(entry.name)) {
+          hashes.add(entry.name.toLowerCase());
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof Deno.errors.NotFound)) {
+        throw err;
+      }
+    }
+  }
+
+  return hashes;
 }
 
 export async function isClipCachedOnDisk(
@@ -213,6 +269,9 @@ function defaultConfigFromEnv(): SeederConfig {
 export class CacheSeederService {
   private readonly deps: CacheSeederDeps;
   private status: SeederStatusState = "idle";
+  private manualPaused = false;
+  private pauseReason: SeederPauseReason | null = null;
+  private thumbnailIdleRemaining: number | null = null;
   private seededCount = 0;
   private cacheBytes = 0;
   private freeDiskBytes: number | null = null;
@@ -227,6 +286,15 @@ export class CacheSeederService {
   private missingDirLogged = false;
   private lastSeenRevision = -1;
   private failedPaths = new Map<string, number>();
+
+  private pathHashCache = new Map<string, string>();
+  private pathHashRevision = -1;
+  private coverageCache: {
+    stats: CacheCoverageStats;
+    revision: number;
+    seededCount: number;
+    computedAt: number;
+  } | null = null;
 
   private running = false;
   private stopRequested = false;
@@ -247,6 +315,7 @@ export class CacheSeederService {
       fetchFn: overrides.fetchFn ?? ((input, init) => fetch(input, init)),
       measureSpaceFn: overrides.measureSpaceFn ?? measureCacheDirectorySpace,
       isCachedFn: overrides.isCachedFn ?? isClipCachedOnDisk,
+      listCachedHashesFn: overrides.listCachedHashesFn ?? collectCachedHashes,
       nowFn: overrides.nowFn ?? (() => Date.now()),
       sleepFn: overrides.sleepFn ?? interruptibleSleep,
     };
@@ -305,6 +374,34 @@ export class CacheSeederService {
     }
   }
 
+  pause(): SeederStatusSnapshot {
+    this.manualPaused = true;
+    if (this.deps.config.enabled) {
+      this.status = "paused";
+      this.pauseReason = "manual";
+      this.thumbnailIdleRemaining = null;
+    }
+    if (this.activeRequestAbort) {
+      this.activeRequestAbort.abortedByUser = true;
+      this.activeRequestAbort.controller.abort();
+    }
+    return this.getStatus();
+  }
+
+  resume(): SeederStatusSnapshot {
+    this.manualPaused = false;
+    if (this.deps.config.enabled) {
+      if (this.pauseReason === "manual") {
+        this.pauseReason = null;
+      }
+      if (this.status === "paused") {
+        this.status = "idle";
+      }
+    }
+    this.sleepAbort?.abort();
+    return this.getStatus();
+  }
+
   getStatus(): SeederStatusSnapshot {
     const now = this.deps.nowFn();
     let activeFailures = 0;
@@ -313,17 +410,132 @@ export class CacheSeederService {
         activeFailures += 1;
       }
     }
+
+    let pauseReason = this.pauseReason;
+    let idleSecondsRemaining: number | null = null;
+
+    if (!this.deps.config.enabled) {
+      pauseReason = null;
+    } else if (this.manualPaused) {
+      pauseReason = "manual";
+    } else if (this.status === "paused" || this.status === "idle") {
+      const localState = this.evaluateLocalIdle();
+      if (localState.reason !== null) {
+        pauseReason = localState.reason;
+        idleSecondsRemaining = localState.idleSecondsRemaining;
+      } else if (pauseReason === "thumbnail_busy") {
+        idleSecondsRemaining = this.thumbnailIdleRemaining;
+      } else {
+        pauseReason = null;
+        idleSecondsRemaining = 0;
+      }
+    }
+
     return {
       enabled: this.deps.config.enabled,
       status: this.status,
+      manualPaused: this.manualPaused,
+      pauseReason,
+      idleSecondsRemaining,
+      idleThresholdSeconds: this.deps.config.idleSeconds,
       seededCount: this.seededCount,
       failedCount: activeFailures,
       cacheBytes: this.cacheBytes,
       maxCacheBytes: this.deps.config.maxCacheBytes,
       freeDiskBytes: this.freeDiskBytes,
+      minFreeDiskBytes: this.deps.config.minFreeDiskBytes,
       currentPath: this.currentPath,
       lastError: this.lastError,
     };
+  }
+
+  private getClipHash(videoPath: string): string {
+    let cached = this.pathHashCache.get(videoPath);
+    if (!cached) {
+      cached = createHash("md5").update(buildChronoCacheKey(videoPath)).digest("hex");
+      this.pathHashCache.set(videoPath, cached);
+    }
+    return cached;
+  }
+
+  async getCoverageStats(): Promise<CacheCoverageStats> {
+    const now = this.deps.nowFn();
+    const currentRevision = this.deps.library.getRevision();
+
+    if (this.coverageCache) {
+      const ageMs = now - this.coverageCache.computedAt;
+      const withinMinThrottle = ageMs < COVERAGE_MIN_THROTTLE_MS;
+      const withinTtlAndUnchanged =
+        ageMs < COVERAGE_TTL_MS &&
+        this.coverageCache.revision === currentRevision &&
+        this.coverageCache.seededCount === this.seededCount;
+      if (withinMinThrottle || withinTtlAndUnchanged) {
+        return this.coverageCache.stats;
+      }
+    }
+
+    const allVideos = this.deps.library.getVideos();
+    if (this.pathHashRevision !== currentRevision) {
+      if (this.pathHashCache.size > 0) {
+        const activePaths = new Set(allVideos.map((video) => video.path));
+        for (const cachedPath of this.pathHashCache.keys()) {
+          if (!activePaths.has(cachedPath)) {
+            this.pathHashCache.delete(cachedPath);
+          }
+        }
+      }
+      this.pathHashRevision = currentRevision;
+    }
+
+    let cachedHashes: Set<string>;
+    try {
+      cachedHashes = await this.deps.listCachedHashesFn(this.deps.config.cacheDir);
+    } catch {
+      cachedHashes = new Set<string>();
+    }
+
+    let totalCached = 0;
+    for (const video of allVideos) {
+      if (cachedHashes.has(this.getClipHash(video.path))) {
+        totalCached += 1;
+      }
+    }
+
+    const knownBlanks = this.deps.library.getKnownBlanksBySize();
+    let blanksCached = 0;
+    for (const video of knownBlanks) {
+      if (cachedHashes.has(this.getClipHash(video.path))) {
+        blanksCached += 1;
+      }
+    }
+
+    const unenrichedCount = this.deps.library.getUnenrichedBySize().length;
+    const tier2 = this.deps.library.getTier2BySize();
+    let tier2Cached = 0;
+    for (const video of tier2) {
+      if (cachedHashes.has(this.getClipHash(video.path))) {
+        tier2Cached += 1;
+      }
+    }
+
+    const stats: CacheCoverageStats = {
+      totalVideos: allVideos.length,
+      totalCached,
+      knownBlanks: knownBlanks.length,
+      blanksCached,
+      unenrichedCount,
+      tier2Total: tier2.length,
+      tier2Cached,
+      measuredAt: now,
+    };
+
+    this.coverageCache = {
+      stats,
+      revision: currentRevision,
+      seededCount: this.seededCount,
+      computedAt: now,
+    };
+    return stats;
   }
 
   private async runLoop(): Promise<void> {
@@ -364,6 +576,8 @@ export class CacheSeederService {
   async runOnce(): Promise<StepOutcome> {
     if (!this.deps.config.enabled) {
       this.status = "disabled";
+      this.pauseReason = null;
+      this.thumbnailIdleRemaining = null;
       return "disabled";
     }
 
@@ -384,10 +598,12 @@ export class CacheSeederService {
     const selection = await this.selectNextCandidate();
     if (selection.interrupted) {
       this.status = "paused";
+      this.pauseReason = this.evaluateLocalIdle().reason ?? "user_activity";
       return "paused";
     }
     if (!selection.entry) {
       this.status = "complete";
+      this.pauseReason = null;
       this.lastError = null;
       return "complete";
     }
@@ -409,19 +625,39 @@ export class CacheSeederService {
     }
   }
 
-  private isLocallyIdle(): boolean {
-    if (this.stopRequested) return false;
-    if (!this.deps.library.isReady()) return false;
-    if (this.activeUserRequests > 0) return false;
+  private evaluateLocalIdle(): {
+    idle: boolean;
+    reason: SeederPauseReason | null;
+    idleSecondsRemaining: number | null;
+  } {
+    if (this.stopRequested || this.manualPaused) {
+      return { idle: false, reason: "manual", idleSecondsRemaining: null };
+    }
+    if (!this.deps.library.isReady()) {
+      return { idle: false, reason: "library_refreshing", idleSecondsRemaining: null };
+    }
+    if (this.activeUserRequests > 0) {
+      return {
+        idle: false,
+        reason: "user_activity",
+        idleSecondsRemaining: this.deps.config.idleSeconds,
+      };
+    }
 
     const now = this.deps.nowFn();
-    if (now - this.lastUserActivityAt < this.deps.config.idleSeconds * 1000) {
-      return false;
+    const elapsedMs = Math.max(0, now - this.lastUserActivityAt);
+    const thresholdMs = this.deps.config.idleSeconds * 1000;
+    if (elapsedMs < thresholdMs) {
+      return {
+        idle: false,
+        reason: "user_activity",
+        idleSecondsRemaining: Math.ceil((thresholdMs - elapsedMs) / 1000),
+      };
     }
 
     const procStatus = this.deps.processing.getStatus();
     if (procStatus.isProcessing || procStatus.queue.length > 0) {
-      return false;
+      return { idle: false, reason: "processing", idleSecondsRemaining: null };
     }
 
     const { stats, updatedAt } = this.deps.stats.getLatestStats();
@@ -432,14 +668,21 @@ export class CacheSeederService {
       typeof stats.utilization === "number" &&
       stats.utilization >= this.deps.config.maxGpuUtil
     ) {
-      return false;
+      return { idle: false, reason: "gpu_busy", idleSecondsRemaining: null };
     }
 
-    return true;
+    return { idle: true, reason: null, idleSecondsRemaining: 0 };
+  }
+
+  private isLocallyIdle(): boolean {
+    return this.evaluateLocalIdle().idle;
   }
 
   private async checkIdleGate(): Promise<{ idle: boolean; unavailable?: boolean }> {
-    if (!this.isLocallyIdle()) {
+    const localState = this.evaluateLocalIdle();
+    if (!localState.idle) {
+      this.pauseReason = localState.reason;
+      this.thumbnailIdleRemaining = null;
       return { idle: false };
     }
 
@@ -453,6 +696,8 @@ export class CacheSeederService {
       if (!response.ok) {
         await response.body?.cancel();
         this.lastError = `Thumbnail health HTTP ${response.status}`;
+        this.pauseReason = "unavailable";
+        this.thumbnailIdleRemaining = null;
         return { idle: false, unavailable: true };
       }
       const health = await response.json() as ThumbnailHealth;
@@ -460,17 +705,28 @@ export class CacheSeederService {
         (health.active_decodes ?? 0) > 0 ||
         (health.active_summaries ?? 0) > 0
       ) {
+        this.pauseReason = "thumbnail_busy";
+        this.thumbnailIdleRemaining = this.deps.config.idleSeconds;
         return { idle: false };
       }
       if (
         typeof health.idle_seconds === "number" &&
         health.idle_seconds < this.deps.config.idleSeconds
       ) {
+        this.pauseReason = "thumbnail_busy";
+        this.thumbnailIdleRemaining = Math.max(
+          1,
+          Math.ceil(this.deps.config.idleSeconds - health.idle_seconds),
+        );
         return { idle: false };
       }
+      this.thumbnailIdleRemaining = null;
+      this.pauseReason = null;
       return { idle: true };
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      this.pauseReason = "unavailable";
+      this.thumbnailIdleRemaining = null;
       return { idle: false, unavailable: true };
     } finally {
       clearTimeout(timeoutId);
@@ -499,6 +755,7 @@ export class CacheSeederService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.lastError = msg;
+      this.pauseReason = "unavailable";
       if (err instanceof Deno.errors.NotFound) {
         if (!this.missingDirLogged) {
           console.warn(
@@ -513,12 +770,14 @@ export class CacheSeederService {
     }
 
     if (this.cacheBytes >= this.deps.config.maxCacheBytes) {
+      this.pauseReason = "cache_cap";
       return { ok: false };
     }
     if (
       this.freeDiskBytes !== null &&
       this.freeDiskBytes < this.deps.config.minFreeDiskBytes
     ) {
+      this.pauseReason = "low_disk";
       return { ok: false };
     }
     return { ok: true };
@@ -596,6 +855,7 @@ export class CacheSeederService {
 
   private async seedEntry(entry: VideoEntry): Promise<StepOutcome> {
     this.status = "seeding";
+    this.pauseReason = null;
     this.currentPath = entry.path;
 
     const controller = new AbortController();
@@ -631,6 +891,9 @@ export class CacheSeederService {
     } catch (err) {
       if (abortState.abortedByUser) {
         this.status = "paused";
+        this.pauseReason = this.manualPaused
+          ? "manual"
+          : (this.evaluateLocalIdle().reason ?? "user_activity");
         return "aborted";
       }
       const message = err instanceof Error ? err.message : String(err);

@@ -221,8 +221,12 @@ router.post("/api/videos/durations", async (ctx) => {
   ctx.response.body = results;
 });
 
-// 5. Get Dirs
+// 5. Get Dirs (served from SQLite index when loaded, SMB walk fallback on cold boot)
 router.get("/api/dirs", async (ctx) => {
+  if (libraryService.hasLoaded()) {
+    ctx.response.body = libraryService.getDirTree();
+    return;
+  }
   const tree = await getDirTree(CONFIG.DATA_DIR);
   ctx.response.body = tree;
 });
@@ -276,8 +280,25 @@ router.all("/api/worker/(.*)", async (ctx) => {
   const pathSuffix = ctx.request.url.pathname.replace("/api/worker", "");
   try {
     let body: BodyInit | null = null;
+    let reEnrichTargetPath: string | null = null;
     if (ctx.request.hasBody) {
-      body = await ctx.request.body.arrayBuffer();
+      const bodyBuffer = await ctx.request.body.arrayBuffer();
+      body = bodyBuffer;
+      if (
+        ctx.request.method === "POST" &&
+        (pathSuffix === "/process" || pathSuffix === "/screen")
+      ) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(bodyBuffer)) as {
+            path?: unknown;
+          };
+          if (typeof parsed.path === "string" && parsed.path.length > 0) {
+            reEnrichTargetPath = parsed.path;
+          }
+        } catch {
+          // Ignore non-JSON bodies
+        }
+      }
     }
 
     const workerResponse = await fetch(`${CONFIG.WORKER_URL}${pathSuffix}`, {
@@ -287,7 +308,31 @@ router.all("/api/worker/(.*)", async (ctx) => {
     });
 
     ctx.response.status = workerResponse.status;
-    ctx.response.body = workerResponse.body;
+    if (reEnrichTargetPath && workerResponse.ok) {
+      const targetPath = reEnrichTargetPath;
+      if (workerResponse.body) {
+        ctx.response.body = workerResponse.body.pipeThrough(
+          new TransformStream({
+            async flush() {
+              try {
+                await libraryService.reEnrich(targetPath);
+              } catch (err) {
+                console.warn(`Failed to re-enrich ${targetPath} after worker ${pathSuffix}:`, err);
+              }
+            },
+          }),
+        );
+      } else {
+        try {
+          await libraryService.reEnrich(targetPath);
+        } catch (err) {
+          console.warn(`Failed to re-enrich ${targetPath} after worker ${pathSuffix}:`, err);
+        }
+        ctx.response.body = workerResponse.body;
+      }
+    } else {
+      ctx.response.body = workerResponse.body;
+    }
 
     for (const [key, value] of workerResponse.headers.entries()) {
       if (key.toLowerCase() !== "content-length") {
@@ -548,7 +593,43 @@ router.delete("/api/processing/queue", (ctx) => {
   ctx.response.body = processingService.clearQueue();
 });
 
-// 11. Cache Seeder Status
-router.get("/api/cache/seeder", (ctx) => {
-  ctx.response.body = cacheSeederService.getStatus();
+// 11. Cache Seeder Status & Controls + Library Index Refresh
+router.get("/api/cache/seeder", async (ctx) => {
+  const status = cacheSeederService.getStatus();
+  const includeCoverage = ctx.request.url.searchParams.get("includeCoverage");
+  if (includeCoverage === "1" || includeCoverage === "true") {
+    const [coverage, index] = await Promise.all([
+      cacheSeederService.getCoverageStats(),
+      Promise.resolve(libraryService.getIndexStatus()),
+    ]);
+    ctx.response.body = {
+      ...status,
+      coverage,
+      index,
+    };
+    return;
+  }
+  ctx.response.body = status;
+});
+
+router.post("/api/cache/seeder/pause", (ctx) => {
+  ctx.response.body = cacheSeederService.pause();
+});
+
+router.post("/api/cache/seeder/resume", (ctx) => {
+  ctx.response.body = cacheSeederService.resume();
+});
+
+router.post("/api/library/refresh", (ctx) => {
+  const alreadyRefreshing = libraryService.isRefreshing();
+  if (!alreadyRefreshing) {
+    libraryService.refresh().catch((err) => {
+      console.error("Manual library refresh failed:", err);
+    });
+  }
+  ctx.response.body = {
+    started: !alreadyRefreshing,
+    refreshing: libraryService.isRefreshing(),
+    index: libraryService.getIndexStatus(),
+  };
 });

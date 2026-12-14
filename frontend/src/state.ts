@@ -106,6 +106,7 @@ export class State {
     const evtSource = new EventSource("/api/events");
     evtSource.addEventListener("update", () => {
       console.log("Library update received, reloading...");
+      this.fetchDirs();
       this.loadVideos(true);
     });
 

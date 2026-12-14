@@ -2,10 +2,25 @@ import { ensureDir, walk } from "@std/fs";
 import { dirname, extname, join, relative } from "@std/path";
 import { CONFIG } from "../config.ts";
 import { normalizeLegacyFormat, Detection, DEFAULT_DETECTION_CATEGORIES } from "../utils.ts";
+import { buildDirTreeFromPaths, type DirNode } from "./files.ts";
 import { sseService } from "./sse.ts";
-import { LibraryStore, type VideoEntry, type VideoState } from "./libraryStore.ts";
+import {
+  LibraryStore,
+  type LibraryStateCounts,
+  type VideoEntry,
+  type VideoState,
+} from "./libraryStore.ts";
 
-export type { VideoEntry, VideoState };
+export type { LibraryStateCounts, VideoEntry, VideoState };
+
+export interface LibraryIndexStatus extends LibraryStateCounts {
+  ready: boolean;
+  refreshing: boolean;
+  lastRefreshAt: number | null;
+  lastRefreshDurationMs: number | null;
+  lastRefreshError: string | null;
+  refreshIntervalSeconds: number;
+}
 
 const LEGACY_CACHE_FILE = ".pan_library_cache.json";
 
@@ -19,6 +34,13 @@ export class LibraryService {
   private started = false;
   private revision = 0;
   private revisionListeners = new Set<() => void>();
+  private refreshPromise: Promise<void> | null = null;
+  private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private lastRefreshAt: number | null = null;
+  private lastRefreshDurationMs: number | null = null;
+  private lastRefreshError: string | null = null;
+  private cachedDirTree: DirNode[] = [];
+  private cachedDirTreeRevision = -1;
 
   constructor(options: { dbPath?: string; autoStart?: boolean } = {}) {
     this.dbPath = options.dbPath ?? CONFIG.LIBRARY_DB_PATH;
@@ -31,6 +53,13 @@ export class LibraryService {
     if (this.started) return;
     this.started = true;
     this.initialize();
+    if (CONFIG.LIBRARY_REFRESH_INTERVAL_SECONDS > 0 && !this.refreshTimer) {
+      this.refreshTimer = setInterval(() => {
+        this.refresh().catch((err) => {
+          console.error("Periodic library refresh failed:", err);
+        });
+      }, CONFIG.LIBRARY_REFRESH_INTERVAL_SECONDS * 1000);
+    }
   }
 
   private async initialize() {
@@ -57,8 +86,39 @@ export class LibraryService {
     return this.ready && !this.refreshing;
   }
 
+  hasLoaded(): boolean {
+    return this.ready;
+  }
+
+  isRefreshing(): boolean {
+    return this.refreshing;
+  }
+
   getRevision(): number {
     return this.revision;
+  }
+
+  getDirTree(): DirNode[] {
+    if (this.cachedDirTreeRevision !== this.revision) {
+      this.cachedDirTree = buildDirTreeFromPaths(
+        this.library.map((video) => video.path),
+      );
+      this.cachedDirTreeRevision = this.revision;
+    }
+    return this.cachedDirTree;
+  }
+
+  getIndexStatus(): LibraryIndexStatus {
+    const counts = this.getStore().getStateCounts();
+    return {
+      ...counts,
+      ready: this.ready,
+      refreshing: this.refreshing,
+      lastRefreshAt: this.lastRefreshAt,
+      lastRefreshDurationMs: this.lastRefreshDurationMs,
+      lastRefreshError: this.lastRefreshError,
+      refreshIntervalSeconds: CONFIG.LIBRARY_REFRESH_INTERVAL_SECONDS,
+    };
   }
 
   onRevisionChange(listener: () => void): () => void {
@@ -92,6 +152,10 @@ export class LibraryService {
   }
 
   close() {
+    if (this.refreshTimer) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
     this.store?.close();
     this.store = null;
   }
@@ -101,93 +165,182 @@ export class LibraryService {
     return [".mp4", ".mov", ".avi", ".mkv", ".webm"].includes(ext);
   }
 
-  async refresh() {
-    console.log("Refreshing video library...");
-    this.refreshing = true;
-    try {
-      const store = this.getStore();
-      const cachedMap = store.loadAll();
-      const tempLib: VideoEntry[] = [];
-
-      // 1. Collect all video files first
-      const entries: { path: string; name: string }[] = [];
-      try {
-          for await (const entry of walk(CONFIG.DATA_DIR)) {
-              if (entry.isFile && this.isVideo(entry.name)) {
-                  entries.push({
-                      path: entry.path,
-                      name: entry.name
-                  });
-              }
-          }
-      } catch(e) {
-          console.error("Error walking directory", e);
-          return;
-      }
-
-      console.log(`Found ${entries.length} video files. Processing metadata...`);
-
-      // 2. Process metadata - FAST SCAN ONLY, no JSON reading
-      for (const entry of entries) {
-           const relPath = relative(CONFIG.DATA_DIR, entry.path);
-           let metadata: Partial<VideoEntry> = {};
-
-           // Helper to reuse cache if mtime matches
-           const cached = cachedMap.get(relPath) ?? this.byPath.get(relPath);
-           try {
-               const info = await Deno.stat(entry.path);
-               const mtime = info.mtime?.getTime() || 0;
-
-               if (cached && cached.mtime === mtime && cached.processed !== undefined && cached.state !== undefined) {
-                   // Reuse cache
-                   metadata = {
-                       duration: cached.duration,
-                       processed: cached.processed,
-                       state: cached.state,
-                       stride: cached.stride,
-                       classifications: cached.classifications
-                   };
-               }
-
-               tempLib.push({
-                 path: relPath,
-                 name: entry.name,
-                 fullPath: entry.path,
-                 size: info.size,
-                 mtime: mtime,
-                 ...metadata
-               });
-           } catch {
-               // Skip if stat fails
-           }
-      }
-
-      // Default sort by name
-      tempLib.sort((a, b) => a.name.localeCompare(b.name));
-      this.library = tempLib;
-      this.byPath.clear();
-      for (const video of this.library) {
-          this.byPath.set(video.path, video);
-      }
-
-      store.syncLibrary(this.library);
-      this.ready = true;
-      this.bumpRevision();
-
-      console.log(`Library refreshed. ${this.library.length} videos found.`);
-      sseService.notifyUpdate();
-    } finally {
-      this.refreshing = false;
+  refresh(): Promise<void> {
+    if (this.refreshPromise) {
+      return this.refreshPromise;
     }
+
+    const promise = (async () => {
+      console.log("Refreshing video library...");
+      this.refreshing = true;
+      const startedAt = Date.now();
+      const wasReady = this.ready;
+
+      try {
+        const store = this.getStore();
+        const cachedMap = store.loadAll();
+        const tempLib: VideoEntry[] = [];
+
+        // 1. Collect all video files and JSON sidecars in a single walk
+        const entries: { path: string; name: string }[] = [];
+        const jsonPaths = new Set<string>();
+        try {
+          for await (const entry of walk(CONFIG.DATA_DIR)) {
+            if (!entry.isFile) continue;
+            if (this.isVideo(entry.name)) {
+              entries.push({
+                path: entry.path,
+                name: entry.name,
+              });
+            } else if (entry.name.toLowerCase().endsWith(".json")) {
+              jsonPaths.add(entry.path);
+            }
+          }
+        } catch (err) {
+          this.lastRefreshError = err instanceof Error ? err.message : String(err);
+          console.error("Error walking directory", err);
+          return;
+        }
+
+        console.log(`Found ${entries.length} video files. Processing metadata...`);
+
+        // 2. Process metadata - FAST SCAN ONLY, statting sidecars only when present
+        for (const entry of entries) {
+          const relPath = relative(CONFIG.DATA_DIR, entry.path);
+          let metadata: Partial<VideoEntry> = {};
+
+          const cached = cachedMap.get(relPath) ?? this.byPath.get(relPath);
+          try {
+            const info = await Deno.stat(entry.path);
+            const mtime = info.mtime?.getTime() || 0;
+
+            if (
+              cached &&
+              cached.mtime === mtime &&
+              cached.processed !== undefined &&
+              cached.state !== undefined
+            ) {
+              const standardJson = `${entry.path}.json`;
+              const dotIdx = entry.path.lastIndexOf(".");
+              const legacyJson = dotIdx > entry.path.lastIndexOf("/")
+                ? `${entry.path.substring(0, dotIdx)}.json`
+                : null;
+              const sidecarPath = jsonPaths.has(standardJson)
+                ? standardJson
+                : (legacyJson && jsonPaths.has(legacyJson) ? legacyJson : null);
+
+              let reuseCached = false;
+              let resolvedJsonMtime = cached.jsonMtime;
+
+              if (sidecarPath) {
+                try {
+                  const jInfo = await Deno.stat(sidecarPath);
+                  const sidecarSize = jInfo.size;
+                  const jsonMtime = jInfo.mtime?.getTime() || 0;
+                  if (sidecarSize > 0) {
+                    if (
+                      cached.processed === true &&
+                      (cached.jsonMtime === undefined || cached.jsonMtime === jsonMtime)
+                    ) {
+                      reuseCached = true;
+                      resolvedJsonMtime = cached.jsonMtime ?? jsonMtime;
+                    }
+                  } else if (cached.processed === false) {
+                    reuseCached = true;
+                    resolvedJsonMtime = undefined;
+                  }
+                } catch {
+                  // Sidecar disappeared mid-scan -> invalidate cached enrichment
+                }
+              } else if (cached.processed === false) {
+                reuseCached = true;
+                resolvedJsonMtime = undefined;
+              }
+
+              if (reuseCached) {
+                metadata = {
+                  jsonMtime: resolvedJsonMtime,
+                  duration: cached.duration,
+                  processed: cached.processed,
+                  state: cached.state,
+                  stride: cached.stride,
+                  classifications: cached.classifications,
+                };
+              }
+            }
+
+            tempLib.push({
+              path: relPath,
+              name: entry.name,
+              fullPath: entry.path,
+              size: info.size,
+              mtime: mtime,
+              ...metadata,
+            });
+          } catch {
+            // Skip if stat fails
+          }
+        }
+
+        // Default sort by name
+        tempLib.sort((a, b) => a.name.localeCompare(b.name));
+
+        let changed = !wasReady || this.byPath.size !== tempLib.length;
+        if (!changed) {
+          for (const nextEntry of tempLib) {
+            const prevEntry = this.byPath.get(nextEntry.path);
+            if (
+              !prevEntry ||
+              prevEntry.size !== nextEntry.size ||
+              prevEntry.mtime !== nextEntry.mtime ||
+              prevEntry.processed !== nextEntry.processed ||
+              prevEntry.state !== nextEntry.state
+            ) {
+              changed = true;
+              break;
+            }
+          }
+        }
+
+        this.library = tempLib;
+        this.byPath.clear();
+        for (const video of this.library) {
+          this.byPath.set(video.path, video);
+        }
+
+        store.syncLibrary(this.library);
+        this.ready = true;
+        this.lastRefreshAt = Date.now();
+        this.lastRefreshDurationMs = Date.now() - startedAt;
+        this.lastRefreshError = null;
+
+        console.log(`Library refreshed. ${this.library.length} videos found.`);
+        if (changed) {
+          this.bumpRevision();
+          sseService.notifyUpdate();
+        }
+      } catch (err) {
+        this.lastRefreshError = err instanceof Error ? err.message : String(err);
+        throw err;
+      } finally {
+        this.refreshing = false;
+      }
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
+
+    this.refreshPromise = promise;
+    return promise;
   }
 
-  async enrichEntry(entry: VideoEntry) {
-      if (entry.processed !== undefined && entry.state !== undefined) return; // Already enriched
+  async enrichEntry(entry: VideoEntry, options: { force?: boolean } = {}) {
+      if (!options.force && entry.processed !== undefined && entry.state !== undefined) return; // Already enriched
 
       const jsonPath = entry.fullPath + ".json";
       const legacyJsonPath = entry.fullPath.substring(0, entry.fullPath.lastIndexOf(".")) + ".json";
 
       let processed = false;
+      let jsonMtime: number | undefined = undefined;
       let state: VideoState = "unprocessed";
       let stride: number | undefined = undefined;
       let classifications: string[] = [];
@@ -195,11 +348,19 @@ export class LibraryService {
       try {
          const jInfo = await Deno.stat(jsonPath);
          processed = jInfo.size > 0;
+         if (processed) {
+           jsonMtime = jInfo.mtime?.getTime() || 0;
+         }
       } catch {
           try {
               const jInfo = await Deno.stat(legacyJsonPath);
               processed = jInfo.size > 0;
-          } catch { }
+              if (processed) {
+                jsonMtime = jInfo.mtime?.getTime() || 0;
+              }
+          } catch {
+              // No sidecar found
+          }
       }
 
       if (processed) {
@@ -261,9 +422,11 @@ export class LibraryService {
               }
           } catch {
               processed = false;
+              jsonMtime = undefined;
               state = "unprocessed";
           }
       } else {
+          jsonMtime = undefined;
           state = "unprocessed";
       }
 
@@ -274,6 +437,7 @@ export class LibraryService {
       }
 
       entry.processed = processed;
+      entry.jsonMtime = jsonMtime;
       entry.state = state;
       entry.stride = stride;
       entry.classifications = classifications;
@@ -281,12 +445,42 @@ export class LibraryService {
       const canonical = this.byPath.get(entry.path);
       if (canonical && canonical !== entry) {
           canonical.processed = processed;
+          canonical.jsonMtime = jsonMtime;
           canonical.state = state;
           canonical.stride = stride;
           canonical.classifications = classifications;
       }
 
       this.getStore().upsertEntry(entry);
+  }
+
+  async reEnrich(relPath: string): Promise<VideoEntry | null> {
+    if (!relPath || relPath.includes("..")) return null;
+    let entry = this.byPath.get(relPath) || this.library.find((video) => video.path === relPath);
+    if (!entry) {
+      const fullPath = join(CONFIG.DATA_DIR, relPath);
+      try {
+        const info = await Deno.stat(fullPath);
+        if (info.isFile && this.isVideo(relPath)) {
+          entry = {
+            path: relPath,
+            name: relPath.split("/").pop() || relPath,
+            fullPath,
+            size: info.size,
+            mtime: info.mtime?.getTime() || 0,
+          };
+          this.library.push(entry);
+          this.library.sort((a, b) => a.name.localeCompare(b.name));
+          this.byPath.set(entry.path, entry);
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (!entry) return null;
+    await this.enrichEntry(entry, { force: true });
+    this.bumpRevision();
+    return entry;
   }
 
   getVideos() {
@@ -352,6 +546,7 @@ export class LibraryService {
       throw new Error("Invalid source directory");
     }
 
+    const existing = this.byPath.get(relPath);
     const fullSrcPath = join(CONFIG.DATA_DIR, relPath);
     const fullDestPath = join(CONFIG.DATA_DIR, destRelPath);
 
@@ -365,10 +560,43 @@ export class LibraryService {
       await Deno.rename(fullSrcPath + ".m3u8", fullDestPath + ".m3u8");
     } catch { /* m3u8 may not exist */ }
 
-    this.library = this.library.filter((v) => v.path !== relPath);
+    let destSize = existing?.size ?? 0;
+    let destMtime = existing?.mtime ?? Date.now();
+    try {
+      const destInfo = await Deno.stat(fullDestPath);
+      destSize = destInfo.size;
+      destMtime = destInfo.mtime?.getTime() || destMtime;
+    } catch { /* fallback to existing metadata */ }
+
+    const classifications = Array.from(
+      new Set([...(existing?.classifications ?? []), "Upload"]),
+    ).sort();
+
+    const destEntry: VideoEntry = {
+      path: destRelPath,
+      name: destRelPath.split("/").pop() || destRelPath,
+      fullPath: fullDestPath,
+      size: destSize,
+      mtime: destMtime,
+      jsonMtime: existing?.jsonMtime,
+      duration: existing?.duration,
+      processed: existing?.processed,
+      state: existing?.state,
+      stride: existing?.stride,
+      classifications,
+    };
+
+    this.library = this.library.filter((v) => v.path !== relPath && v.path !== destRelPath);
     this.byPath.delete(relPath);
     this.getStore().deletePath(relPath);
+
+    this.library.push(destEntry);
+    this.library.sort((a, b) => a.name.localeCompare(b.name));
+    this.byPath.set(destRelPath, destEntry);
+    this.getStore().upsertEntry(destEntry);
+
     this.bumpRevision();
+    sseService.notifyUpdate();
     return destRelPath;
   }
 }

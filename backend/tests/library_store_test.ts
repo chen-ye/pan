@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import { LibraryStore, type VideoEntry } from "../src/services/libraryStore.ts";
 
 function makeEntry(overrides: Partial<VideoEntry> & { path: string; size: number }): VideoEntry {
@@ -131,5 +132,74 @@ Deno.test("LibraryStore - returns SQL priority queues in exact order", () => {
     );
   } finally {
     store.close();
+  }
+});
+
+Deno.test("LibraryStore - migrates legacy schema without json_mtime and computes state counts", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "pan_store_mig_" });
+  const dbPath = join(tempDir, "legacy.db");
+
+  try {
+    // Seed a legacy DB without json_mtime column
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE videos (
+        path TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        full_path TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        duration REAL,
+        processed INTEGER,
+        state TEXT,
+        stride INTEGER,
+        classifications TEXT
+      );
+      INSERT INTO videos (path, name, full_path, size, mtime, processed, state, stride, classifications)
+      VALUES ('NVR-blank/legacy.mp4', 'legacy.mp4', '/data/NVR-blank/legacy.mp4', 1000, 123, 1, 'blank', 1, '[]');
+    `);
+    legacyDb.close();
+
+    const store = new LibraryStore(dbPath);
+    try {
+      const migratedRow = store.loadAll().get("NVR-blank/legacy.mp4");
+      assertEquals(migratedRow?.state, "blank");
+      assertEquals(migratedRow?.jsonMtime, undefined);
+
+      store.syncLibrary([
+        makeEntry({
+          path: "NVR-blank/legacy.mp4",
+          size: 1000,
+          processed: true,
+          state: "blank",
+          jsonMtime: 555_000,
+        }),
+        makeEntry({ path: "NVR-blank/dir_only_blank.mp4", size: 900 }),
+        makeEntry({ path: "NVR-unprocessed/u1.mp4", size: 800 }),
+        makeEntry({ path: "NVR-unprocessed/u2.mp4", size: 700, processed: false, state: "unprocessed" }),
+        makeEntry({ path: "NVR-unprocessed/c1.mp4", size: 600, processed: true, state: "candidate" }),
+        makeEntry({ path: "NVR-unprocessed/d1.mp4", size: 500, processed: true, state: "detected" }),
+        makeEntry({ path: "NVR-upload/a1.mp4", size: 400, processed: true, state: "annotated" }),
+      ]);
+
+      assertEquals(store.loadAll().get("NVR-blank/legacy.mp4")?.jsonMtime, 555_000);
+      assertEquals(store.getStateCounts(), {
+        totalVideos: 7,
+        knownBlanks: 2,
+        unenrichedCount: 2,
+        byState: {
+          blank: 1,
+          unprocessed: 1,
+          candidate: 1,
+          detected: 1,
+          annotated: 1,
+          unenriched: 2,
+        },
+      });
+    } finally {
+      store.close();
+    }
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
   }
 });

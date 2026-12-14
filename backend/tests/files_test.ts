@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { getDirTree } from "../src/services/files.ts";
+import { buildDirTreeFromPaths, getDirTree } from "../src/services/files.ts";
 
 Deno.test("getDirTree - builds directory structure correctly", async () => {
   // Setup temp directory
@@ -43,4 +43,32 @@ Deno.test("getDirTree - builds directory structure correctly", async () => {
     // Cleanup
     await Deno.remove(tempDir, { recursive: true });
   }
+});
+
+Deno.test("buildDirTreeFromPaths - deduplicates, ignores root files, and sorts recursively", () => {
+  assertEquals(buildDirTreeFromPaths([]), []);
+
+  const tree = buildDirTreeFromPaths([
+    "root_level.mp4",
+    "NVR-upload/Front/2025/09/01/clip_2.mp4",
+    "NVR-blank/Backyard/2025/08/21/clip_1.mp4",
+    "NVR-blank/Backyard/2025/08/21/clip_2.mp4",
+    "NVR-blank\\Alpha\\2024\\01\\clip_0.mp4",
+    "NVR-blank/empty_file_only_ignored.mp4",
+  ]);
+
+  assertEquals(tree.map((node) => node.name), ["NVR-blank", "NVR-upload"]);
+  assertEquals(tree[0].path, "NVR-blank");
+  assertEquals(tree[0].children.map((node) => node.name), ["Alpha", "Backyard"]);
+  assertEquals(tree[0].children[0].children[0].path, "NVR-blank/Alpha/2024");
+  assertEquals(tree[0].children[0].children[0].children[0].path, "NVR-blank/Alpha/2024/01");
+  assertEquals(tree[0].children[1].children.length, 1);
+  assertEquals(
+    tree[0].children[1].children[0].children[0].children[0].path,
+    "NVR-blank/Backyard/2025/08/21",
+  );
+  assertEquals(
+    tree[1].children[0].children[0].children[0].children[0].path,
+    "NVR-upload/Front/2025/09/01",
+  );
 });

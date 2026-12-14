@@ -124,5 +124,5 @@ volumes:
       vfs-read-ahead: "${RCLONE_VFS_READ_AHEAD:-128M}"
       vfs-read-chunk-size: "${RCLONE_VFS_READ_CHUNK_SIZE:-128M}"
       vfs-read-chunk-streams: "${RCLONE_VFS_READ_CHUNK_STREAMS:-0}"
-      dir-cache-time: "${RCLONE_DIR_CACHE_TIME:-2h}"
+      dir-cache-time: "${RCLONE_DIR_CACHE_TIME:-15m}"
       allow_other: "true"

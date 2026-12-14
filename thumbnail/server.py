@@ -737,6 +737,9 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         out_height: int,
         temp_dir: Path,
     ) -> tuple[bytes | None, str | None]:
+        target_count = 15 if out_width > 640 else 11
+        max_peaks = 7 if out_width > 640 else 5
+
         init_info = _read_fmp4_init_bytes(target_path)
         if init_info is not None:
             _init_bytes, _init_end, file_size = init_info
@@ -760,6 +763,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 pinned_ratios = self._load_sidecar_detection_ratios(
                     target_path,
                     duration_hint=self._lookup_metadata_duration(rel_path),
+                    max_ratios=max_peaks,
                 )
                 pinned_flags = [False] * len(scores)
                 for ratio in pinned_ratios:
@@ -769,8 +773,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 selected_indices, peak_positions = _select_chrono_frames(
                     scores,
                     pinned_flags,
-                    target_count=11,
-                    max_peaks=5,
+                    target_count=target_count,
+                    max_peaks=max_peaks,
                 )
                 bundle = _extract_fmp4_fragments_by_index(
                     target_path,
@@ -826,6 +830,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                         out_width,
                         out_height,
                         explicit_timestamps=explicit_timestamps,
+                        target_count=target_count,
+                        max_peaks=max_peaks,
                     ),
                     None,
                 )
@@ -840,6 +846,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 duration,
                 out_width,
                 out_height,
+                target_count=target_count,
+                max_peaks=max_peaks,
             ),
             None,
         )
@@ -848,8 +856,9 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         self,
         target_path: Path,
         duration_hint: float | None = None,
+        max_ratios: int = 5,
     ) -> list[float]:
-        """Extract up to 5 temporally spaced peak detection ratios [0..1] from <video>.json."""
+        """Extract up to max_ratios temporally spaced peak detection ratios [0..1] from <video>.json."""
         sidecar_path = Path(f"{target_path}.json")
         try:
             if not sidecar_path.is_file():
@@ -903,7 +912,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             scored_ratios.sort(key=lambda item: item[0], reverse=True)
             chosen_ratios: list[float] = []
             for _conf, ratio in scored_ratios:
-                if len(chosen_ratios) >= 5:
+                if len(chosen_ratios) >= max_ratios:
                     break
                 if all(abs(ratio - existing) >= 0.04 for existing in chosen_ratios):
                     chosen_ratios.append(ratio)
@@ -1287,14 +1296,25 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             logger.error("ffprobe duration error for %s: %s", rel_path, exc)
             return None
 
-    def _build_indexed_chrono_timestamps(self, target_path: Path, duration: float, sample_count: int = 11) -> list[float]:
-        pinned_ratios = self._load_sidecar_detection_ratios(target_path, duration_hint=duration)
+    def _build_indexed_chrono_timestamps(
+        self,
+        target_path: Path,
+        duration: float,
+        sample_count: int = 11,
+        max_peaks: int = 5,
+    ) -> list[float]:
+        pinned_ratios = self._load_sidecar_detection_ratios(
+            target_path,
+            duration_hint=duration,
+            max_ratios=max_peaks,
+        )
         if not pinned_ratios:
             return [duration * (idx + 0.5) / sample_count for idx in range(sample_count)]
 
-        pinned_timestamps = [duration * ratio for ratio in pinned_ratios[:5]]
+        pinned_timestamps = [duration * ratio for ratio in pinned_ratios[:max_peaks]]
         needed_bg = sample_count - len(pinned_timestamps)
-        uniform_candidates = [duration * (idx + 0.5) / 23 for idx in range(23)]
+        candidate_grid = max(23, sample_count * 2 + 1)
+        uniform_candidates = [duration * (idx + 0.5) / candidate_grid for idx in range(candidate_grid)]
         far_candidates = [
             cand
             for cand in uniform_candidates
@@ -1312,6 +1332,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         out_width: int,
         out_height: int,
         explicit_timestamps: list[float] | None = None,
+        target_count: int = 11,
+        max_peaks: int = 5,
     ) -> bytes | None:
         if not explicit_timestamps and duration < 6.0:
             midpoint = duration * 0.5
@@ -1325,7 +1347,12 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         timestamps = (
             explicit_timestamps
             if explicit_timestamps
-            else self._build_indexed_chrono_timestamps(target_path, duration, 11)
+            else self._build_indexed_chrono_timestamps(
+                target_path,
+                duration,
+                sample_count=target_count,
+                max_peaks=max_peaks,
+            )
         )
         sample_count = len(timestamps)
         if sample_count < 3:

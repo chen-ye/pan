@@ -485,3 +485,109 @@ Deno.test("CacheSeeder - puts HTTP 500 errors on 1h cooldown and advances to nex
   // Clean up reference check for join import usage
   assertEquals(join("/a", "b"), "/a/b");
 });
+
+Deno.test("CacheSeeder - pause/resume aborts mid-flight, reports pauseReason & idle countdown, and caches coverage", async () => {
+  const tempCache = await Deno.makeTempDir({ prefix: "pan_cov_cache_" });
+  try {
+    let nowMs = 100_000;
+    let inFlightAborted = false;
+    const blankClip = makeVideo({
+      path: "NVR-blank/Backyard/blank_1.mp4",
+      size: 5000,
+      state: "blank",
+    });
+    const candClip = makeVideo({
+      path: "NVR-unprocessed/Backyard/cand_1.mp4",
+      size: 4000,
+      state: "candidate",
+    });
+    const unknownClip = makeVideo({
+      path: "NVR-unprocessed/Backyard/unknown_1.mp4",
+      size: 3000,
+    });
+    const library = new MockLibrary([blankClip, candClip, unknownClip]);
+
+    // Pre-cache candClip on disk so collectCachedHashes sees its MD5 file without HTTP requests
+    const candFile = getNginxCacheFilePath(tempCache, buildChronoCacheKey(candClip.path));
+    await Deno.mkdir(candFile.slice(0, candFile.lastIndexOf("/")), { recursive: true });
+    await Deno.writeTextFile(candFile, "cached-cand");
+
+    const seeder = new CacheSeederService({
+      config: defaultTestConfig(tempCache),
+      library,
+      processing: { getStatus: () => ({ isProcessing: false, queue: [] }) },
+      stats: { getLatestStats: () => ({ stats: { utilization: 0 }, updatedAt: nowMs }) },
+      nowFn: () => nowMs,
+      measureSpaceFn: () => Promise.resolve({ cacheBytes: 100, freeDiskBytes: 50_000_000 }),
+      fetchFn: (url, init) => {
+        if (url.endsWith("/health")) {
+          return Promise.resolve(healthyThumbnailResponse());
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            inFlightAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      },
+    });
+
+    // Live idle countdown while waiting 30s
+    let snapshot = seeder.getStatus();
+    assertEquals(snapshot.pauseReason, "user_activity");
+    assertEquals(snapshot.idleSecondsRemaining, 30);
+
+    nowMs += 12_000;
+    snapshot = seeder.getStatus();
+    assertEquals(snapshot.idleSecondsRemaining, 18);
+
+    // Reach idle window and start mid-flight seed
+    nowMs += 20_000;
+    const runPromise = seeder.runOnce();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assertEquals(seeder.getStatus().currentPath, blankClip.path);
+
+    // Manual pause aborts mid-flight and locks pauseReason = "manual"
+    const pausedSnapshot = seeder.pause();
+    assertEquals(pausedSnapshot.manualPaused, true);
+    assertEquals(pausedSnapshot.status, "paused");
+    assertEquals(pausedSnapshot.pauseReason, "manual");
+    assertEquals(await runPromise, "aborted");
+    assertEquals(inFlightAborted, true);
+    assertEquals(await seeder.runOnce(), "paused");
+
+    // Resume clears manualPaused and allows seeding loop again
+    const resumedSnapshot = seeder.resume();
+    assertEquals(resumedSnapshot.manualPaused, false);
+    assertEquals(resumedSnapshot.pauseReason, null);
+
+    // Coverage stats read from tempCache on disk (1 of 3 cached, 0 of 1 blanks, 1 unenriched, 1 of 1 tier2)
+    const cov1 = await seeder.getCoverageStats();
+    assertEquals(cov1, {
+      totalVideos: 3,
+      totalCached: 1,
+      knownBlanks: 1,
+      blanksCached: 0,
+      unenrichedCount: 1,
+      tier2Total: 1,
+      tier2Cached: 1,
+      measuredAt: nowMs,
+    });
+
+    // Add blankClip to disk and verify TTL cache preserves cov1 within 15s, then updates after 16s
+    const blankFile = getNginxCacheFilePath(tempCache, buildChronoCacheKey(blankClip.path));
+    await Deno.mkdir(blankFile.slice(0, blankFile.lastIndexOf("/")), { recursive: true });
+    await Deno.writeTextFile(blankFile, "cached-blank");
+
+    nowMs += 5_000;
+    const covCached = await seeder.getCoverageStats();
+    assertEquals(covCached.blanksCached, 0);
+
+    nowMs += 11_000; // +16s total > 15s TTL
+    const covUpdated = await seeder.getCoverageStats();
+    assertEquals(covUpdated.blanksCached, 1);
+    assertEquals(covUpdated.totalCached, 2);
+  } finally {
+    await Deno.remove(tempCache, { recursive: true });
+  }
+});

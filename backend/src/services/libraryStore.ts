@@ -16,11 +16,19 @@ export interface VideoEntry {
   fullPath: string;
   size: number;
   mtime: number;
+  jsonMtime?: number;
   duration?: number;
   processed?: boolean;
   state?: VideoState;
   stride?: number;
   classifications?: string[];
+}
+
+export interface LibraryStateCounts {
+  totalVideos: number;
+  knownBlanks: number;
+  unenrichedCount: number;
+  byState: Record<VideoState | "unenriched", number>;
 }
 
 const VALID_VIDEO_STATES = new Set<string>([
@@ -53,6 +61,9 @@ function rowToVideoEntry(row: Record<string, unknown>): VideoEntry {
     mtime: Number(row.mtime ?? 0),
   };
 
+  if (typeof row.json_mtime === "number") {
+    entry.jsonMtime = row.json_mtime;
+  }
   if (typeof row.duration === "number") {
     entry.duration = row.duration;
   }
@@ -91,6 +102,8 @@ export class LibraryStore {
   private readonly knownBlanksStmt: StatementSync;
   private readonly unenrichedStmt: StatementSync;
   private readonly tier2Stmt: StatementSync;
+  private readonly stateCountsStmt: StatementSync;
+  private readonly knownBlanksCountStmt: StatementSync;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -106,6 +119,7 @@ export class LibraryStore {
         full_path TEXT NOT NULL,
         size INTEGER NOT NULL,
         mtime INTEGER NOT NULL,
+        json_mtime INTEGER,
         duration REAL,
         processed INTEGER,
         state TEXT,
@@ -116,15 +130,23 @@ export class LibraryStore {
       CREATE INDEX IF NOT EXISTS idx_videos_size ON videos(size DESC);
     `);
 
+    const columns = this.db.prepare("PRAGMA table_info(videos)").all() as Array<
+      Record<string, unknown>
+    >;
+    if (!columns.some((col) => col.name === "json_mtime")) {
+      this.db.exec("ALTER TABLE videos ADD COLUMN json_mtime INTEGER");
+    }
+
     this.upsertStmt = this.db.prepare(`
       INSERT INTO videos (
-        path, name, full_path, size, mtime, duration, processed, state, stride, classifications
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        path, name, full_path, size, mtime, json_mtime, duration, processed, state, stride, classifications
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         name = excluded.name,
         full_path = excluded.full_path,
         size = excluded.size,
         mtime = excluded.mtime,
+        json_mtime = excluded.json_mtime,
         duration = COALESCE(excluded.duration, videos.duration),
         processed = excluded.processed,
         state = excluded.state,
@@ -156,6 +178,13 @@ export class LibraryStore {
         WHEN 'detected' THEN 3
         ELSE 4
       END, size DESC
+    `);
+    this.stateCountsStmt = this.db.prepare(`
+      SELECT state, COUNT(*) AS cnt FROM videos GROUP BY state
+    `);
+    this.knownBlanksCountStmt = this.db.prepare(`
+      SELECT COUNT(*) AS cnt FROM videos
+      WHERE state = 'blank' OR path LIKE 'NVR-blank/%' OR path LIKE '%/NVR-blank/%'
     `);
   }
 
@@ -271,6 +300,45 @@ export class LibraryStore {
     return this.queryEntries(this.tier2Stmt);
   }
 
+  getStateCounts(): LibraryStateCounts {
+    const byState: Record<VideoState | "unenriched", number> = {
+      unprocessed: 0,
+      candidate: 0,
+      blank: 0,
+      detected: 0,
+      annotated: 0,
+      unenriched: 0,
+    };
+    let totalVideos = 0;
+
+    const rows = this.stateCountsStmt.all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const count = Number(row.cnt ?? 0);
+      totalVideos += count;
+      const rawState = row.state;
+      if (rawState === null || rawState === undefined) {
+        byState.unenriched += count;
+      } else {
+        const parsed = parseState(rawState);
+        if (parsed) {
+          byState[parsed] += count;
+        } else {
+          byState.unenriched += count;
+        }
+      }
+    }
+
+    const blankRow = this.knownBlanksCountStmt.get() as Record<string, unknown> | undefined;
+    const knownBlanks = Number(blankRow?.cnt ?? 0);
+
+    return {
+      totalVideos,
+      knownBlanks,
+      unenrichedCount: byState.unenriched,
+      byState,
+    };
+  }
+
   close(): void {
     this.db.close();
   }
@@ -282,6 +350,7 @@ export class LibraryStore {
       entry.fullPath,
       entry.size,
       entry.mtime,
+      entry.jsonMtime ?? null,
       entry.duration ?? null,
       entry.processed === undefined ? null : entry.processed ? 1 : 0,
       entry.state ?? null,
