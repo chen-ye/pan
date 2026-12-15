@@ -114,6 +114,7 @@ export interface CacheCoverageStats {
   knownBlanks: number;
   blanksCached: number;
   unenrichedCount: number;
+  unplayableCount: number;
   tier2Total: number;
   tier2Cached: number;
   measuredAt: number;
@@ -125,6 +126,7 @@ export interface LibraryIndexStatus {
   totalVideos: number;
   knownBlanks: number;
   unenrichedCount: number;
+  unplayableCount: number;
   byState: Record<VideoState | "unenriched", number>;
   lastRefreshAt: number | null;
   lastRefreshDurationMs: number | null;
@@ -141,6 +143,7 @@ export interface CacheStatusResponse {
   idleThresholdSeconds: number;
   seededCount: number;
   failedCount: number;
+  unplayableCount: number;
   cacheBytes: number;
   maxCacheBytes: number;
   freeDiskBytes: number | null;

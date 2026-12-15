@@ -45,6 +45,7 @@ export interface CacheCoverageStats {
   knownBlanks: number;
   blanksCached: number;
   unenrichedCount: number;
+  unplayableCount: number;
   tier2Total: number;
   tier2Cached: number;
   measuredAt: number;
@@ -59,6 +60,7 @@ export interface SeederStatusSnapshot {
   idleThresholdSeconds: number;
   seededCount: number;
   failedCount: number;
+  unplayableCount: number;
   cacheBytes: number;
   maxCacheBytes: number;
   freeDiskBytes: number | null;
@@ -87,6 +89,8 @@ export interface CacheSeederLibraryDep {
   getKnownBlanksBySize: () => VideoEntry[];
   getUnenrichedBySize: () => VideoEntry[];
   getTier2BySize: () => VideoEntry[];
+  markUnplayable?: (relPath: string) => void;
+  getUnplayableCount?: () => number;
   onRevisionChange: (listener: () => void) => () => void;
 }
 
@@ -121,6 +125,7 @@ export type StepOutcome =
   | "complete"
   | "unavailable"
   | "seeded"
+  | "skipped"
   | "failed"
   | "aborted";
 
@@ -286,6 +291,7 @@ export class CacheSeederService {
   private missingDirLogged = false;
   private lastSeenRevision = -1;
   private failedPaths = new Map<string, number>();
+  private sessionUnplayablePaths = new Set<string>();
 
   private pathHashCache = new Map<string, string>();
   private pathHashRevision = -1;
@@ -293,6 +299,7 @@ export class CacheSeederService {
     stats: CacheCoverageStats;
     revision: number;
     seededCount: number;
+    unplayableCount: number;
     computedAt: number;
   } | null = null;
 
@@ -440,6 +447,7 @@ export class CacheSeederService {
       idleThresholdSeconds: this.deps.config.idleSeconds,
       seededCount: this.seededCount,
       failedCount: activeFailures,
+      unplayableCount: this.countUnplayable(),
       cacheBytes: this.cacheBytes,
       maxCacheBytes: this.deps.config.maxCacheBytes,
       freeDiskBytes: this.freeDiskBytes,
@@ -458,9 +466,23 @@ export class CacheSeederService {
     return cached;
   }
 
+  private countUnplayable(): number {
+    if (this.deps.library.getUnplayableCount) {
+      return this.deps.library.getUnplayableCount();
+    }
+    const paths = new Set(this.sessionUnplayablePaths);
+    for (const video of this.deps.library.getVideos()) {
+      if (video.unplayable) {
+        paths.add(video.path);
+      }
+    }
+    return paths.size;
+  }
+
   async getCoverageStats(): Promise<CacheCoverageStats> {
     const now = this.deps.nowFn();
     const currentRevision = this.deps.library.getRevision();
+    const currentUnplayableCount = this.countUnplayable();
 
     if (this.coverageCache) {
       const ageMs = now - this.coverageCache.computedAt;
@@ -468,7 +490,8 @@ export class CacheSeederService {
       const withinTtlAndUnchanged =
         ageMs < COVERAGE_TTL_MS &&
         this.coverageCache.revision === currentRevision &&
-        this.coverageCache.seededCount === this.seededCount;
+        this.coverageCache.seededCount === this.seededCount &&
+        this.coverageCache.unplayableCount === currentUnplayableCount;
       if (withinMinThrottle || withinTtlAndUnchanged) {
         return this.coverageCache.stats;
       }
@@ -524,6 +547,7 @@ export class CacheSeederService {
       knownBlanks: knownBlanks.length,
       blanksCached,
       unenrichedCount,
+      unplayableCount: currentUnplayableCount,
       tier2Total: tier2.length,
       tier2Cached,
       measuredAt: now,
@@ -533,6 +557,7 @@ export class CacheSeederService {
       stats,
       revision: currentRevision,
       seededCount: this.seededCount,
+      unplayableCount: currentUnplayableCount,
       computedAt: now,
     };
     return stats;
@@ -558,6 +583,7 @@ export class CacheSeederService {
   private delayForOutcome(outcome: StepOutcome): number {
     switch (outcome) {
       case "seeded":
+      case "skipped":
         return 0;
       case "failed":
         return 1000;
@@ -621,6 +647,11 @@ export class CacheSeederService {
     for (const [path, expiresAt] of this.failedPaths.entries()) {
       if (expiresAt <= now || !validPaths.has(path)) {
         this.failedPaths.delete(path);
+      }
+    }
+    for (const path of this.sessionUnplayablePaths) {
+      if (!validPaths.has(path)) {
+        this.sessionUnplayablePaths.delete(path);
       }
     }
   }
@@ -807,7 +838,11 @@ export class CacheSeederService {
     };
 
     const isEligible = async (entry: VideoEntry): Promise<boolean | "interrupted"> => {
-      if (this.isOnCooldown(entry.path, now)) {
+      if (
+        entry.unplayable ||
+        this.sessionUnplayablePaths.has(entry.path) ||
+        this.isOnCooldown(entry.path, now)
+      ) {
         return false;
       }
       diskChecks += 1;
@@ -827,7 +862,13 @@ export class CacheSeederService {
     // Pass 1b: Lazily enrich remaining state IS NULL clips (largest first) for newly discovered blanks
     let enrichments = 0;
     for (const entry of this.deps.library.getUnenrichedBySize()) {
-      if (this.isOnCooldown(entry.path, now)) continue;
+      if (
+        entry.unplayable ||
+        this.sessionUnplayablePaths.has(entry.path) ||
+        this.isOnCooldown(entry.path, now)
+      ) {
+        continue;
+      }
       if (!this.isLocallyIdle()) return { interrupted: true };
 
       enrichments += 1;
@@ -874,6 +915,12 @@ export class CacheSeederService {
 
       if (!response.ok) {
         await response.body?.cancel();
+        if (response.status === 422) {
+          this.sessionUnplayablePaths.add(entry.path);
+          this.deps.library.markUnplayable?.(entry.path);
+          console.warn(`Cache seeder skipped unplayable clip (HTTP 422): ${entry.path}`);
+          return "skipped";
+        }
         this.recordFailure(entry.path, `HTTP ${response.status}`);
         return "failed";
       }

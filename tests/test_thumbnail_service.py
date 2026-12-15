@@ -735,3 +735,97 @@ def test_chrono_mode_uses_15_frames_for_detail_and_11_for_sidebar(
         sidebar_fg = sidebar_cmd[sidebar_cmd.index("-filter_complex") + 1]
         assert "trim=end_frame=11" in sidebar_fg
         assert "tmedian=radius=5" in sidebar_fg
+
+
+def test_chrono_mode_short_clip_clamps_sample_count_and_tail_span(running_server: str) -> None:
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10SHORTCLAMP"
+    probe_ok = MagicMock(returncode=0, stdout=b"9.984\n", stderr=b"")
+    ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=1280")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.read() == fake_jpeg
+        conn.close()
+
+        ffmpeg_cmd = mock_run.call_args_list[1][0][0]
+        assert ffmpeg_cmd.count("-i") == 9
+        filter_complex = ffmpeg_cmd[ffmpeg_cmd.index("-filter_complex") + 1]
+        assert "tmedian=radius=4" in filter_complex
+
+        seek_times = [
+            float(ffmpeg_cmd[idx + 1])
+            for idx, token in enumerate(ffmpeg_cmd)
+            if token == "-ss"
+        ]
+        assert len(seek_times) == 9
+        assert all(ts < 8.0 for ts in seek_times)
+
+
+def test_chrono_mode_falls_back_to_frame_zero_when_midpoint_or_indexed_fails(
+    running_server: str,
+) -> None:
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10FRAMEZERO"
+    probe_ok = MagicMock(returncode=0, stdout=b"1.024\n", stderr=b"")
+    midpoint_empty = MagicMock(returncode=69, stdout=b"", stderr=b"Nothing was written into output file")
+    frame_zero_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
+
+    with patch("subprocess.run", side_effect=[probe_ok, midpoint_empty, frame_zero_ok]) as mock_run:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.read() == fake_jpeg
+        conn.close()
+
+        assert mock_run.call_count == 3
+        fallback_cmd = mock_run.call_args_list[2][0][0]
+        assert "-ss" not in fallback_cmd
+
+
+def test_chrono_mode_unplayable_media_returns_422(running_server: str) -> None:
+    probe_ok = MagicMock(returncode=0, stdout=b"1.024\n", stderr=b"")
+    midpoint_fail = MagicMock(
+        returncode=69,
+        stdout=b"",
+        stderr=b"Nothing was written into output file",
+    )
+    # Include --enable-cuda-llvm in banner to guard against matching bare "cuda" build flags
+    frame_zero_corrupt = MagicMock(
+        returncode=69,
+        stdout=b"",
+        stderr=(
+            b"ffmpeg version 7.1.1 configuration: --enable-cuda-llvm\n"
+            b"[hevc] Invalid NAL unit size (93290 > 44584). Error splitting the input into NAL units.\n"
+            b"Could not open encoder before EOF\n"
+        ),
+    )
+
+    with patch("subprocess.run", side_effect=[probe_ok, midpoint_fail, frame_zero_corrupt]) as mock_run:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
+        resp = conn.getresponse()
+        assert resp.status == 422
+        resp.read()
+        conn.close()
+        assert mock_run.call_count == 3
+
+
+def test_chrono_mode_transient_io_error_returns_500(running_server: str) -> None:
+    probe_ok = MagicMock(returncode=0, stdout=b"1.024\n", stderr=b"")
+    midpoint_fail = MagicMock(returncode=1, stdout=b"", stderr=b"Input/output error")
+    frame_zero_io_err = MagicMock(
+        returncode=1,
+        stdout=b"",
+        stderr=b"Input/output error while decoding stream (Invalid NAL unit size)",
+    )
+
+    with patch("subprocess.run", side_effect=[probe_ok, midpoint_fail, frame_zero_io_err]):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
+        resp = conn.getresponse()
+        assert resp.status == 500
+        resp.read()
+        conn.close()

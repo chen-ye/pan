@@ -432,8 +432,9 @@ export class CacheStatusDialog extends LitElement {
     const coverage = data.coverage;
     if (!coverage) return "";
 
+    const playableTotal = Math.max(0, coverage.totalVideos - coverage.unplayableCount);
     const blanksPct = formatPercent(coverage.blanksCached, coverage.knownBlanks);
-    const totalPct = formatPercent(coverage.totalCached, coverage.totalVideos);
+    const totalPct = formatPercent(coverage.totalCached, playableTotal);
 
     return html`
       <sl-divider></sl-divider>
@@ -452,9 +453,9 @@ export class CacheStatusDialog extends LitElement {
 
         <div class="bar-block">
           <div class="bar-label">
-            <span>Full Library</span>
+            <span>Full Library (Playable)</span>
             <span class="bar-meta">
-              ${coverage.totalCached.toLocaleString()} / ${coverage.totalVideos
+              ${coverage.totalCached.toLocaleString()} / ${playableTotal
                 .toLocaleString()} (${totalPct.toFixed(1)}%)
             </span>
           </div>
@@ -473,6 +474,14 @@ export class CacheStatusDialog extends LitElement {
           <div class="stat-card">
             <span class="stat-label">Cooldown Failures</span>
             <span class="stat-value">${data.failedCount.toLocaleString()}</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Unplayable Clips</span>
+            <span class="stat-value">${coverage.unplayableCount.toLocaleString()}</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Playable Clips</span>
+            <span class="stat-value">${playableTotal.toLocaleString()}</span>
           </div>
           <div class="stat-card">
             <span class="stat-label">Total Indexed</span>

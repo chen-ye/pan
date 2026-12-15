@@ -109,6 +109,45 @@ def _resolve_temp_dir() -> str | None:
     return None
 
 
+TRANSIENT_FFMPEG_MARKERS = (
+    "input/output error",
+    "no such file",
+    "permission denied",
+    "resource temporarily unavailable",
+    "timed out",
+    "connection",
+    "cannot allocate memory",
+    "out of memory",
+    "cuda error",
+    "cuda driver",
+    "cuda initialization",
+    "cannot load libcuda",
+    "no cuda-capable device",
+)
+
+UNPLAYABLE_FFMPEG_MARKERS = (
+    "invalid data found when processing input",
+    "invalid nal unit size",
+    "error splitting the input into nal units",
+    "moov atom not found",
+    "partial file",
+    "nothing was written into output file",
+    "output file is empty",
+    "could not open encoder before eof",
+    "does not contain any stream",
+    "received no packets",
+    "end of file",
+)
+
+
+def _is_unplayable_ffmpeg_error(stderr_text: str) -> bool:
+    """Return True only when stderr indicates definitively corrupt/unplayable media (never transient I/O)."""
+    lowered = stderr_text.lower()
+    if any(marker in lowered for marker in TRANSIENT_FFMPEG_MARKERS):
+        return False
+    return any(marker in lowered for marker in UNPLAYABLE_FFMPEG_MARKERS)
+
+
 def _compute_scan_radius(file_size: int) -> int:
     """Scale sliding tmedian radius (2..15) so >=60 MB clips get a 31s background window."""
     return max(2, min(15, int(file_size / (4 * 1024 * 1024))))
@@ -574,6 +613,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         """Fallback CPU decode in case GPU decode or CUDA lock times out."""
         cmd = [
             FFMPEG_BIN,
+            "-hide_banner",
             "-threads",
             "2",
             "-nostdin",
@@ -618,6 +658,67 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         except (subprocess.SubprocessError, OSError) as exc:
             logger.error("CPU fallback decode process error for %s at %.3fs: %s", rel_path, timestamp, exc)
             return None
+
+    def _decode_first_frame_fallback(
+        self,
+        target_path: Path,
+        rel_path: str,
+        out_width: int,
+        out_height: int,
+    ) -> tuple[bytes | None, bool]:
+        """Last-resort CPU decode from packet 0 without -ss; returns (jpeg_bytes, is_unplayable)."""
+        cmd = [
+            FFMPEG_BIN,
+            "-hide_banner",
+            "-threads",
+            "2",
+            "-nostdin",
+            "-an",
+            "-sn",
+            "-dn",
+            "-i",
+            str(target_path),
+            "-vf",
+            f"scale={out_width}:{out_height}",
+            "-vframes",
+            "1",
+            "-f",
+            "image2",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                jpeg_bytes = proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
+                return jpeg_bytes, False
+
+            err_text = self._decode_text(proc.stderr)
+            is_unplayable = _is_unplayable_ffmpeg_error(err_text)
+            log_fn = logger.warning if is_unplayable else logger.error
+            log_fn(
+                "First-frame fallback failed for %s (exit code %d, unplayable=%s): %s",
+                rel_path,
+                proc.returncode,
+                is_unplayable,
+                err_text[-500:].strip(),
+            )
+            return None, is_unplayable
+        except subprocess.TimeoutExpired:
+            logger.error("First-frame fallback timed out for %s", rel_path)
+            return None, False
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.error("First-frame fallback process error for %s: %s", rel_path, exc)
+            return None, False
 
     @staticmethod
     def _decode_text(payload: bytes | str | None) -> str:
@@ -684,7 +785,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 with tempfile.TemporaryDirectory(dir=_resolve_temp_dir()) as temp_dir_str:
                     temp_dir = Path(temp_dir_str)
                     if mode == "chrono":
-                        jpeg_bytes, error_msg = self._render_chrono_summary(
+                        jpeg_bytes, error_msg, status_code = self._render_chrono_summary(
                             target_path,
                             rel_path,
                             out_width,
@@ -692,7 +793,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                             temp_dir,
                         )
                         if jpeg_bytes is None:
-                            self.send_error(500, error_msg or "Chrono summary generation failed")
+                            self.send_error(status_code, error_msg or "Chrono summary generation failed")
                             return
                     else:
                         bundle = self._slice_fmp4_bundle(
@@ -729,6 +830,23 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         finally:
             _end_work("summary", is_seed=is_seed)
 
+    def _finish_with_first_frame_fallback(
+        self,
+        target_path: Path,
+        rel_path: str,
+        out_width: int,
+        out_height: int,
+        default_error: str,
+    ) -> tuple[bytes | None, str | None, int]:
+        fb_bytes, is_unplayable = self._decode_first_frame_fallback(
+            target_path, rel_path, out_width, out_height
+        )
+        if fb_bytes is not None:
+            return fb_bytes, None, 200
+        if is_unplayable:
+            return None, "Unplayable or corrupt video media", 422
+        return None, default_error, 500
+
     def _render_chrono_summary(
         self,
         target_path: Path,
@@ -736,7 +854,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         out_width: int,
         out_height: int,
         temp_dir: Path,
-    ) -> tuple[bytes | None, str | None]:
+    ) -> tuple[bytes | None, str | None, int]:
         target_count = 15 if out_width > 640 else 11
         max_peaks = 7 if out_width > 640 else 5
 
@@ -758,7 +876,11 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                     single_bytes = self._decode_frame_gpu(
                         target_path, rel_path, mid_ts, scale_vf
                     ) or self._decode_frame_cpu(target_path, rel_path, mid_ts, scale_vf)
-                    return single_bytes, None
+                    if single_bytes is not None:
+                        return single_bytes, None, 200
+                    return self._finish_with_first_frame_fallback(
+                        target_path, rel_path, out_width, out_height, "Chrono summary generation failed"
+                    )
 
                 pinned_ratios = self._load_sidecar_detection_ratios(
                     target_path,
@@ -797,7 +919,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                         use_gpu=True,
                     )
                     if gpu_bytes is not None:
-                        return gpu_bytes, None
+                        return gpu_bytes, None, 200
                     cpu_bytes = self._execute_single_stream_chrono(
                         selected_mp4,
                         len(bundle.fragments),
@@ -808,7 +930,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                         use_gpu=False,
                     )
                     if cpu_bytes is not None:
-                        return cpu_bytes, None
+                        return cpu_bytes, None, 200
                     logger.warning(
                         "Single-stream fMP4 chrono failed for %s; falling back to indexed chrono",
                         rel_path,
@@ -816,40 +938,48 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
 
                 duration = self._probe_duration(target_path, rel_path)
                 if duration is None or duration <= 0.0:
-                    return None, "Failed to probe video duration"
+                    return self._finish_with_first_frame_fallback(
+                        target_path, rel_path, out_width, out_height, "Failed to probe video duration"
+                    )
                 explicit_timestamps = (
                     [duration * idx / max(1, len(scores) - 1) for idx in selected_indices]
                     if bundle is None
                     else None
                 )
-                return (
-                    self._render_indexed_chronophotograph(
-                        target_path,
-                        rel_path,
-                        duration,
-                        out_width,
-                        out_height,
-                        explicit_timestamps=explicit_timestamps,
-                        target_count=target_count,
-                        max_peaks=max_peaks,
-                    ),
-                    None,
+                rendered = self._render_indexed_chronophotograph(
+                    target_path,
+                    rel_path,
+                    duration,
+                    out_width,
+                    out_height,
+                    explicit_timestamps=explicit_timestamps,
+                    target_count=target_count,
+                    max_peaks=max_peaks,
+                )
+                if rendered is not None:
+                    return rendered, None, 200
+                return self._finish_with_first_frame_fallback(
+                    target_path, rel_path, out_width, out_height, "Chrono summary generation failed"
                 )
 
         duration = self._probe_duration(target_path, rel_path)
         if duration is None or duration <= 0.0:
-            return None, "Failed to probe video duration"
-        return (
-            self._render_indexed_chronophotograph(
-                target_path,
-                rel_path,
-                duration,
-                out_width,
-                out_height,
-                target_count=target_count,
-                max_peaks=max_peaks,
-            ),
-            None,
+            return self._finish_with_first_frame_fallback(
+                target_path, rel_path, out_width, out_height, "Failed to probe video duration"
+            )
+        rendered = self._render_indexed_chronophotograph(
+            target_path,
+            rel_path,
+            duration,
+            out_width,
+            out_height,
+            target_count=target_count,
+            max_peaks=max_peaks,
+        )
+        if rendered is not None:
+            return rendered, None, 200
+        return self._finish_with_first_frame_fallback(
+            target_path, rel_path, out_width, out_height, "Chrono summary generation failed"
         )
 
     def _load_sidecar_detection_ratios(
@@ -1303,22 +1433,27 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         sample_count: int = 11,
         max_peaks: int = 5,
     ) -> list[float]:
+        # Keep short clips clear of truncated trailing GOPs while preserving full range on normal clips.
+        span = max(1.0, duration * 0.80) if duration <= 30.0 else duration
         pinned_ratios = self._load_sidecar_detection_ratios(
             target_path,
             duration_hint=duration,
             max_ratios=max_peaks,
         )
         if not pinned_ratios:
-            return [duration * (idx + 0.5) / sample_count for idx in range(sample_count)]
+            return [span * (idx + 0.5) / sample_count for idx in range(sample_count)]
 
-        pinned_timestamps = [duration * ratio for ratio in pinned_ratios[:max_peaks]]
+        if duration <= 30.0:
+            pinned_timestamps = [min(span, duration * ratio) for ratio in pinned_ratios[:max_peaks]]
+        else:
+            pinned_timestamps = [duration * ratio for ratio in pinned_ratios[:max_peaks]]
         needed_bg = sample_count - len(pinned_timestamps)
         candidate_grid = max(23, sample_count * 2 + 1)
-        uniform_candidates = [duration * (idx + 0.5) / candidate_grid for idx in range(candidate_grid)]
+        uniform_candidates = [span * (idx + 0.5) / candidate_grid for idx in range(candidate_grid)]
         far_candidates = [
             cand
             for cand in uniform_candidates
-            if all(abs(cand - pinned_ts) >= duration * 0.03 for pinned_ts in pinned_timestamps)
+            if all(abs(cand - pinned_ts) >= span * 0.03 for pinned_ts in pinned_timestamps)
         ]
         pool = far_candidates if len(far_candidates) >= needed_bg else uniform_candidates
         bg_timestamps = [pool[int(len(pool) * idx / needed_bg)] for idx in range(needed_bg)]
@@ -1344,16 +1479,20 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 f"scale={out_width}:{out_height}",
             )
 
-        timestamps = (
-            explicit_timestamps
-            if explicit_timestamps
-            else self._build_indexed_chrono_timestamps(
+        if explicit_timestamps:
+            timestamps = explicit_timestamps
+        else:
+            effective_count = min(target_count, max(3, int(duration)))
+            if effective_count % 2 == 0:
+                effective_count -= 1
+            effective_count = max(3, effective_count)
+            effective_peaks = min(max_peaks, effective_count // 2)
+            timestamps = self._build_indexed_chrono_timestamps(
                 target_path,
                 duration,
-                sample_count=target_count,
-                max_peaks=max_peaks,
+                sample_count=effective_count,
+                max_peaks=effective_peaks,
             )
-        )
         sample_count = len(timestamps)
         if sample_count < 3:
             midpoint = timestamps[sample_count // 2] if timestamps else duration * 0.5
@@ -1432,6 +1571,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
 
         cmd = [
             FFMPEG_BIN,
+            "-hide_banner",
             "-threads",
             "2",
             "-nostdin",
@@ -1519,6 +1659,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
 
         cmd = [
             FFMPEG_BIN,
+            "-hide_banner",
             "-threads",
             "2",
             "-nostdin",

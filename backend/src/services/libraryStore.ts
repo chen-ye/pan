@@ -22,12 +22,14 @@ export interface VideoEntry {
   state?: VideoState;
   stride?: number;
   classifications?: string[];
+  unplayable?: boolean;
 }
 
 export interface LibraryStateCounts {
   totalVideos: number;
   knownBlanks: number;
   unenrichedCount: number;
+  unplayableCount: number;
   byState: Record<VideoState | "unenriched", number>;
 }
 
@@ -88,6 +90,9 @@ function rowToVideoEntry(row: Record<string, unknown>): VideoEntry {
       // Ignore malformed classifications JSON
     }
   }
+  if (row.unplayable === 1) {
+    entry.unplayable = true;
+  }
   return entry;
 }
 
@@ -104,6 +109,8 @@ export class LibraryStore {
   private readonly tier2Stmt: StatementSync;
   private readonly stateCountsStmt: StatementSync;
   private readonly knownBlanksCountStmt: StatementSync;
+  private readonly markUnplayableStmt: StatementSync;
+  private readonly unplayableCountStmt: StatementSync;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -124,7 +131,8 @@ export class LibraryStore {
         processed INTEGER,
         state TEXT,
         stride INTEGER,
-        classifications TEXT
+        classifications TEXT,
+        unplayable INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_videos_state_size ON videos(state, size DESC);
       CREATE INDEX IF NOT EXISTS idx_videos_size ON videos(size DESC);
@@ -136,11 +144,14 @@ export class LibraryStore {
     if (!columns.some((col) => col.name === "json_mtime")) {
       this.db.exec("ALTER TABLE videos ADD COLUMN json_mtime INTEGER");
     }
+    if (!columns.some((col) => col.name === "unplayable")) {
+      this.db.exec("ALTER TABLE videos ADD COLUMN unplayable INTEGER NOT NULL DEFAULT 0");
+    }
 
     this.upsertStmt = this.db.prepare(`
       INSERT INTO videos (
-        path, name, full_path, size, mtime, json_mtime, duration, processed, state, stride, classifications
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        path, name, full_path, size, mtime, json_mtime, duration, processed, state, stride, classifications, unplayable
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         name = excluded.name,
         full_path = excluded.full_path,
@@ -151,7 +162,8 @@ export class LibraryStore {
         processed = excluded.processed,
         state = excluded.state,
         stride = excluded.stride,
-        classifications = excluded.classifications
+        classifications = excluded.classifications,
+        unplayable = excluded.unplayable
     `);
     this.deleteStmt = this.db.prepare("DELETE FROM videos WHERE path = ?");
     this.countStmt = this.db.prepare("SELECT COUNT(*) AS cnt FROM videos");
@@ -159,12 +171,16 @@ export class LibraryStore {
     this.listPathsStmt = this.db.prepare("SELECT path FROM videos");
     this.knownBlanksStmt = this.db.prepare(`
       SELECT * FROM videos
-      WHERE state = 'blank' OR path LIKE 'NVR-blank/%' OR path LIKE '%/NVR-blank/%'
+      WHERE (state = 'blank' OR path LIKE 'NVR-blank/%' OR path LIKE '%/NVR-blank/%')
+        AND COALESCE(unplayable, 0) = 0
       ORDER BY size DESC
     `);
     this.unenrichedStmt = this.db.prepare(`
       SELECT * FROM videos
-      WHERE state IS NULL AND path NOT LIKE 'NVR-blank/%' AND path NOT LIKE '%/NVR-blank/%'
+      WHERE state IS NULL
+        AND path NOT LIKE 'NVR-blank/%'
+        AND path NOT LIKE '%/NVR-blank/%'
+        AND COALESCE(unplayable, 0) = 0
       ORDER BY size DESC
     `);
     this.tier2Stmt = this.db.prepare(`
@@ -172,6 +188,7 @@ export class LibraryStore {
       WHERE state IN ('candidate', 'unprocessed', 'detected', 'annotated')
         AND path NOT LIKE 'NVR-blank/%'
         AND path NOT LIKE '%/NVR-blank/%'
+        AND COALESCE(unplayable, 0) = 0
       ORDER BY CASE state
         WHEN 'candidate' THEN 1
         WHEN 'unprocessed' THEN 2
@@ -184,7 +201,14 @@ export class LibraryStore {
     `);
     this.knownBlanksCountStmt = this.db.prepare(`
       SELECT COUNT(*) AS cnt FROM videos
-      WHERE state = 'blank' OR path LIKE 'NVR-blank/%' OR path LIKE '%/NVR-blank/%'
+      WHERE (state = 'blank' OR path LIKE 'NVR-blank/%' OR path LIKE '%/NVR-blank/%')
+        AND COALESCE(unplayable, 0) = 0
+    `);
+    this.markUnplayableStmt = this.db.prepare(`
+      UPDATE videos SET unplayable = ? WHERE path = ?
+    `);
+    this.unplayableCountStmt = this.db.prepare(`
+      SELECT COUNT(*) AS cnt FROM videos WHERE COALESCE(unplayable, 0) = 1
     `);
   }
 
@@ -300,6 +324,15 @@ export class LibraryStore {
     return this.queryEntries(this.tier2Stmt);
   }
 
+  markUnplayable(relPath: string, unplayable = true): void {
+    this.markUnplayableStmt.run(unplayable ? 1 : 0, relPath);
+  }
+
+  getUnplayableCount(): number {
+    const row = this.unplayableCountStmt.get() as Record<string, unknown> | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   getStateCounts(): LibraryStateCounts {
     const byState: Record<VideoState | "unenriched", number> = {
       unprocessed: 0,
@@ -335,6 +368,7 @@ export class LibraryStore {
       totalVideos,
       knownBlanks,
       unenrichedCount: byState.unenriched,
+      unplayableCount: this.getUnplayableCount(),
       byState,
     };
   }
@@ -356,6 +390,7 @@ export class LibraryStore {
       entry.state ?? null,
       entry.stride ?? null,
       entry.classifications ? JSON.stringify(entry.classifications) : null,
+      entry.unplayable ? 1 : 0,
     );
   }
 

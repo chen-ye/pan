@@ -187,6 +187,7 @@ Deno.test("LibraryStore - migrates legacy schema without json_mtime and computes
         totalVideos: 7,
         knownBlanks: 2,
         unenrichedCount: 2,
+        unplayableCount: 0,
         byState: {
           blank: 1,
           unprocessed: 1,
@@ -196,6 +197,18 @@ Deno.test("LibraryStore - migrates legacy schema without json_mtime and computes
           unenriched: 2,
         },
       });
+
+      // Mark one blank and one tier-2 entry unplayable -> excluded from queues & counted
+      store.markUnplayable("NVR-blank/dir_only_blank.mp4", true);
+      store.markUnplayable("NVR-unprocessed/u1.mp4", true);
+      assertEquals(store.getUnplayableCount(), 2);
+      assertEquals(
+        store.getKnownBlanksBySize().map((entry) => entry.path),
+        ["NVR-blank/legacy.mp4"],
+      );
+      assertEquals(store.getUnenrichedBySize(), []);
+      assertEquals(store.getStateCounts().knownBlanks, 1);
+      assertEquals(store.getStateCounts().unplayableCount, 2);
     } finally {
       store.close();
     }

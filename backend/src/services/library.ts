@@ -217,6 +217,15 @@ export class LibraryService {
             if (
               cached &&
               cached.mtime === mtime &&
+              cached.size === info.size &&
+              cached.unplayable
+            ) {
+              metadata.unplayable = true;
+            }
+
+            if (
+              cached &&
+              cached.mtime === mtime &&
               cached.processed !== undefined &&
               cached.state !== undefined
             ) {
@@ -259,6 +268,7 @@ export class LibraryService {
 
               if (reuseCached) {
                 metadata = {
+                  ...metadata,
                   jsonMtime: resolvedJsonMtime,
                   duration: cached.duration,
                   processed: cached.processed,
@@ -294,7 +304,8 @@ export class LibraryService {
               prevEntry.size !== nextEntry.size ||
               prevEntry.mtime !== nextEntry.mtime ||
               prevEntry.processed !== nextEntry.processed ||
-              prevEntry.state !== nextEntry.state
+              prevEntry.state !== nextEntry.state ||
+              (prevEntry.unplayable ?? false) !== (nextEntry.unplayable ?? false)
             ) {
               changed = true;
               break;
@@ -516,6 +527,19 @@ export class LibraryService {
     return null;
   }
 
+  markUnplayable(relPath: string): void {
+    const existing = this.byPath.get(relPath);
+    if (existing) {
+      existing.unplayable = true;
+    }
+    this.getStore().markUnplayable(relPath, true);
+    this.bumpRevision();
+  }
+
+  getUnplayableCount(): number {
+    return this.getStore().getUnplayableCount();
+  }
+
   async deleteVideo(relPath: string) {
     if (relPath.includes("..")) throw new Error("Invalid path");
     const fullPath = join(CONFIG.DATA_DIR, relPath);
@@ -584,6 +608,7 @@ export class LibraryService {
       state: existing?.state,
       stride: existing?.stride,
       classifications,
+      unplayable: existing?.unplayable,
     };
 
     this.library = this.library.filter((v) => v.path !== relPath && v.path !== destRelPath);

@@ -26,6 +26,8 @@ class MockLibrary implements CacheSeederLibraryDep {
   revision = 1;
   videos: VideoEntry[];
   enrichHandler: (entry: VideoEntry) => void;
+  markUnplayable?: (relPath: string) => void;
+  getUnplayableCount?: () => number;
   private listeners = new Set<() => void>();
 
   constructor(
@@ -56,9 +58,10 @@ class MockLibrary implements CacheSeederLibraryDep {
   getKnownBlanksBySize(): VideoEntry[] {
     return this.videos
       .filter((entry) =>
-        entry.state === "blank" ||
-        entry.path.startsWith("NVR-blank/") ||
-        entry.path.includes("/NVR-blank/")
+        !entry.unplayable &&
+        (entry.state === "blank" ||
+          entry.path.startsWith("NVR-blank/") ||
+          entry.path.includes("/NVR-blank/"))
       )
       .sort((left, right) => right.size - left.size);
   }
@@ -66,6 +69,7 @@ class MockLibrary implements CacheSeederLibraryDep {
   getUnenrichedBySize(): VideoEntry[] {
     return this.videos
       .filter((entry) =>
+        !entry.unplayable &&
         entry.state === undefined &&
         !entry.path.startsWith("NVR-blank/") &&
         !entry.path.includes("/NVR-blank/")
@@ -82,6 +86,7 @@ class MockLibrary implements CacheSeederLibraryDep {
     };
     return this.videos
       .filter((entry) =>
+        !entry.unplayable &&
         entry.state !== undefined &&
         entry.state !== "blank" &&
         !entry.path.startsWith("NVR-blank/") &&
@@ -569,6 +574,7 @@ Deno.test("CacheSeeder - pause/resume aborts mid-flight, reports pauseReason & i
       knownBlanks: 1,
       blanksCached: 0,
       unenrichedCount: 1,
+      unplayableCount: 0,
       tier2Total: 1,
       tier2Cached: 1,
       measuredAt: nowMs,
@@ -590,4 +596,71 @@ Deno.test("CacheSeeder - pause/resume aborts mid-flight, reports pauseReason & i
   } finally {
     await Deno.remove(tempCache, { recursive: true });
   }
+});
+
+Deno.test("CacheSeeder - skips HTTP 422 unplayable clips permanently without cooldown failure", async () => {
+  let nowMs = 10_000;
+  const cachedSet = new Set<string>();
+  const markedUnplayable: string[] = [];
+  const brokenClip = makeVideo({
+    path: "NVR-blank/corrupt_2023.mp4",
+    size: 5000,
+    state: "blank",
+  });
+  const healthyClip = makeVideo({
+    path: "NVR-blank/healthy_2023.mp4",
+    size: 3000,
+    state: "blank",
+  });
+  const library = new MockLibrary([brokenClip, healthyClip]);
+  library.markUnplayable = (relPath: string) => {
+    markedUnplayable.push(relPath);
+    const target = library.videos.find((entry) => entry.path === relPath);
+    if (target) target.unplayable = true;
+    library.revision += 1;
+  };
+  library.getUnplayableCount = () =>
+    library.videos.filter((entry) => Boolean(entry.unplayable)).length;
+
+  const seeder = new CacheSeederService({
+    config: defaultTestConfig(),
+    library,
+    processing: { getStatus: () => ({ isProcessing: false, queue: [] }) },
+    stats: { getLatestStats: () => ({ stats: { utilization: 0 }, updatedAt: nowMs }) },
+    nowFn: () => nowMs,
+    measureSpaceFn: () => Promise.resolve({ cacheBytes: 0, freeDiskBytes: 50_000_000 }),
+    isCachedFn: (_dir, videoPath) => Promise.resolve(cachedSet.has(videoPath)),
+    listCachedHashesFn: () => Promise.resolve(new Set<string>()),
+    fetchFn: (url) => {
+      if (url.endsWith("/health")) {
+        return Promise.resolve(healthyThumbnailResponse());
+      }
+      const vidPath = new URL(url).searchParams.get("path")!;
+      if (vidPath === brokenClip.path) {
+        return Promise.resolve(new Response("Unplayable media", { status: 422 }));
+      }
+      cachedSet.add(vidPath);
+      return Promise.resolve(
+        new Response(new Uint8Array(256), {
+          status: 200,
+          headers: { "X-Cache-Status": "MISS" },
+        }),
+      );
+    },
+  });
+
+  nowMs += 40_000;
+  assertEquals(await seeder.runOnce(), "skipped");
+  assertEquals(markedUnplayable, [brokenClip.path]);
+  assertEquals(seeder.getStatus().failedCount, 0);
+  assertEquals(seeder.getStatus().lastError, null);
+  assertEquals(seeder.getStatus().unplayableCount, 1);
+
+  // Immediately proceeds to seed healthyClip, then completes without retrying brokenClip
+  assertEquals(await seeder.runOnce(), "seeded");
+  assertEquals(seeder.getStatus().seededCount, 1);
+  assertEquals(await seeder.runOnce(), "complete");
+
+  const coverage = await seeder.getCoverageStats();
+  assertEquals(coverage.unplayableCount, 1);
 });
