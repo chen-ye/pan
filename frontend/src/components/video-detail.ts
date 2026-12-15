@@ -1,4 +1,6 @@
 import { css, html, LitElement } from "lit";
+import { keyed } from "lit/directives/keyed.js";
+import { repeat } from "lit/directives/repeat.js";
 import { SignalWatcher } from "@lit-labs/signals";
 import Hls from "hls.js";
 import { clampPlaybackSpeed, State } from "../state.ts";
@@ -345,20 +347,20 @@ export class VideoDetail extends SignalWatcher(LitElement) {
   }
 
   drawOverlays() {
-    const video = this.shadowRoot?.querySelector("video") as HTMLVideoElement;
+    const video = this.shadowRoot?.querySelector("video") as HTMLVideoElement | null;
     const canvas = this.shadowRoot?.querySelector(
       "#overlay-canvas",
-    ) as HTMLCanvasElement;
+    ) as HTMLCanvasElement | null;
     if (!video || !canvas) return;
 
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
     const results = this.state.currentResults.get();
-    if (!results) {
-      const ctx = canvas.getContext("2d")!;
+    if (!results || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
-
-    const ctx = canvas.getContext("2d")!;
 
     // Match canvas size to video display size
     if (
@@ -433,6 +435,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
   }
 
   private setupVideo(video: HTMLVideoElement, path: string) {
+    video.onerror = null;
     this.applyPlaybackSpeed(video);
 
     if (this.hls) {
@@ -442,8 +445,11 @@ export class VideoDetail extends SignalWatcher(LitElement) {
 
     const m3u8Url = `/videos/${path}.m3u8`;
     const mp4Url = `/videos/${path}`;
+    let hasLoadedCurrentVideo = false;
 
     const fallbackToMp4 = (reason?: string) => {
+      if (this.lastVideoPath !== path) return;
+      video.onerror = null;
       this.applyPlaybackSpeed(video);
       if (this.hls) {
         this.hls.destroy();
@@ -452,11 +458,11 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       if (reason) {
         console.info(`HLS fallback to direct MP4 (${reason}): ${path}`);
       }
-      const currentTime = video.currentTime;
+      const previousTime = hasLoadedCurrentVideo ? video.currentTime : 0;
       video.src = mp4Url;
       this.applyPlaybackSpeed(video);
-      if (currentTime > 0) {
-        video.currentTime = currentTime;
+      if (previousTime > 0) {
+        video.currentTime = previousTime;
       }
       video.play().catch(() => {});
     };
@@ -547,6 +553,8 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       this.applyPlaybackSpeed(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (this.hls !== hls || this.lastVideoPath !== path) return;
+        hasLoadedCurrentVideo = true;
         networkRetryCount = 0;
         mediaRetryCount = 0;
         this.applyPlaybackSpeed(video);
@@ -554,11 +562,14 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       });
 
       hls.on(Hls.Events.FRAG_LOADED, () => {
+        if (this.hls !== hls || this.lastVideoPath !== path) return;
+        hasLoadedCurrentVideo = true;
         networkRetryCount = 0;
         mediaRetryCount = 0;
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (this.hls !== hls || this.lastVideoPath !== path) return;
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR: {
@@ -574,7 +585,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
                   `HLS network error (${data.details}), recovering attempt ${networkRetryCount}/${MAX_NETWORK_RETRIES}...`
                 );
                 setTimeout(() => {
-                  if (this.hls === hls) {
+                  if (this.hls === hls && this.lastVideoPath === path) {
                     hls.startLoad();
                   }
                 }, 1000 * networkRetryCount);
@@ -605,7 +616,9 @@ export class VideoDetail extends SignalWatcher(LitElement) {
       video.src = m3u8Url;
       this.applyPlaybackSpeed(video);
       video.onerror = () => {
-        fallbackToMp4("Native HLS error");
+        if (this.lastVideoPath === path) {
+          fallbackToMp4("Native HLS error");
+        }
       };
     } else {
       fallbackToMp4();
@@ -670,6 +683,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     const isProcessed = vidData && vidData.processed;
 
     const results = this.state.currentResults.get();
+    const resultDetections = results?.detections ?? [];
     const playbackSpeed = this.state.playbackSpeed.get();
 
     const job = this.state.processingJob.get();
@@ -678,7 +692,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     const processingProgress = isProcessingCurrent ? job.progress : 0;
     const effectiveDuration = this.getEffectiveDuration();
     const detectionMarkers = bucketDetectionMarkers(
-      results?.detections ?? [],
+      resultDetections,
       effectiveDuration,
     );
 
@@ -699,17 +713,20 @@ export class VideoDetail extends SignalWatcher(LitElement) {
             </video>
             <canvas id="overlay-canvas"></canvas>
             ${this.showChrono
-              ? html`
-                <img
-                  class="chrono-overlay"
-                  width="1280"
-                  height="720"
-                  decoding="async"
-                  src="${buildChronoUrl(currentPath, 1280)}"
-                  alt="Chronophotograph summary"
-                  @error="${this.onChronoError}"
-                />
-              `
+              ? keyed(
+                currentPath,
+                html`
+                  <img
+                    class="chrono-overlay"
+                    width="1280"
+                    height="720"
+                    decoding="async"
+                    src="${buildChronoUrl(currentPath, 1280)}"
+                    alt="Chronophotograph summary"
+                    @error="${this.onChronoError}"
+                  />
+                `,
+              )
               : ""}
         </div>
       </div>
@@ -726,18 +743,21 @@ export class VideoDetail extends SignalWatcher(LitElement) {
         >
           <div class="filmstrip-clip">
             ${!this.filmstripError
-              ? html`
-                <img
-                  class="filmstrip-img"
-                  width="1280"
-                  height="72"
-                  decoding="async"
-                  src="${buildFilmstripUrl(currentPath)}"
-                  alt=""
-                  draggable="false"
-                  @error="${this.onFilmstripError}"
-                />
-              `
+              ? keyed(
+                currentPath,
+                html`
+                  <img
+                    class="filmstrip-img"
+                    width="1280"
+                    height="72"
+                    decoding="async"
+                    src="${buildFilmstripUrl(currentPath)}"
+                    alt=""
+                    draggable="false"
+                    @error="${this.onFilmstripError}"
+                  />
+                `,
+              )
               : ""}
             ${detectionMarkers.map(
               (marker) => html`
@@ -877,9 +897,10 @@ export class VideoDetail extends SignalWatcher(LitElement) {
           `
           : ""} ${results
           ? html`
-            <p><strong>Detections:</strong> ${results.detections.length}</p>
-            <p><strong>Resolution:</strong> ${results.metadata.width}x${results
-              .metadata.height}</p>
+            <p><strong>Detections:</strong> ${resultDetections.length}</p>
+            ${results.metadata
+              ? html`<p><strong>Resolution:</strong> ${results.metadata.width}x${results.metadata.height}</p>`
+              : ""}
             ${results.info?.screening ? html`
               <p><strong>Screening Status:</strong> ${results.info.screening.status || "N/A"}</p>
               ${results.info.screening.strides_completed ? html`
@@ -890,26 +911,35 @@ export class VideoDetail extends SignalWatcher(LitElement) {
               ` : ""}
             ` : ""}
 
-            ${results.detections.length > 0
+            ${resultDetections.length > 0
               ? html`
                 <h3 style="margin-top: var(--sl-spacing-medium);">
-                  Detection Snapshots (${Math.min(results.detections.length, 30)}${results.detections.length > 30 ? ` of ${results.detections.length}` : ""})
+                  Detection Snapshots (${Math.min(resultDetections.length, 30)}${resultDetections.length > 30 ? ` of ${resultDetections.length}` : ""})
                 </h3>
-                <div class="thumbnail-gallery" id="thumbnail-gallery">
-                  ${results.detections.slice(0, 30).map((det) => {
-                    const [x, y, w, h] = det.bbox;
-                    const currentVideo = this.state.currentVideoPath.get() || "";
-                    const thumbUrl = `/thumbnail/?path=${encodeURIComponent(currentVideo)}&time=${det.timestamp}&bbox=${x},${y},${w},${h}&size=320`;
-                    return html`
-                      <div class="thumbnail-item" @click="${() => this.seekToTimestamp(det.timestamp)}" title="Jump to ${det.timestamp.toFixed(1)}s">
-                        <img loading="lazy" src="${thumbUrl}" alt="${det.category} detection" />
-                        <div class="thumbnail-label">
-                          ${det.category} ${(det.conf * 100).toFixed(0)}% @ ${det.timestamp.toFixed(1)}s
-                        </div>
-                      </div>
-                    `;
-                  })}
-                </div>
+                ${keyed(
+                  currentPath,
+                  html`
+                    <div class="thumbnail-gallery" id="thumbnail-gallery">
+                      ${repeat(
+                        resultDetections.slice(0, 30),
+                        (det, idx) =>
+                          `${currentPath}:${idx}:${det.timestamp}:${det.bbox.join(",")}`,
+                        (det) => {
+                          const [bboxX, bboxY, bboxW, bboxH] = det.bbox;
+                          const thumbUrl = `/thumbnail/?path=${encodeURIComponent(currentPath)}&time=${det.timestamp}&bbox=${bboxX},${bboxY},${bboxW},${bboxH}&size=320`;
+                          return html`
+                            <div class="thumbnail-item" @click="${() => this.seekToTimestamp(det.timestamp)}" title="Jump to ${det.timestamp.toFixed(1)}s">
+                              <img loading="lazy" src="${thumbUrl}" alt="${det.category} detection" />
+                              <div class="thumbnail-label">
+                                ${det.category} ${(det.conf * 100).toFixed(0)}% @ ${det.timestamp.toFixed(1)}s
+                              </div>
+                            </div>
+                          `;
+                        },
+                      )}
+                    </div>
+                  `,
+                )}
               `
               : ""}
           `

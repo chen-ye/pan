@@ -1,4 +1,5 @@
 import { signal, computed } from "@lit-labs/signals";
+import { SignalMap } from "signal-utils/map";
 import { effect } from "signal-utils/subtle/microtask-effect";
 import type SlButton from "@shoelace-style/shoelace/dist/components/button/button.js";
 import type { GpuStats, Result, TreeNode, Video } from "./types.ts";
@@ -41,10 +42,23 @@ export function clampPlaybackSpeed(speed: number): number {
   return Math.min(MAX_PLAYBACK_SPEED, Math.max(MIN_PLAYBACK_SPEED, speed));
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    err.name === "AbortError"
+  );
+}
+
 export class State {
   videos = signal<Video[]>([]);
   currentVideoPath = signal<string | null>(null);
-  currentResults = signal<Result | null>(null);
+  resultsCache = new SignalMap<string, Result>();
+  currentResults = computed<Result | null>(() => {
+    const path = this.currentVideoPath.get();
+    return path ? (this.resultsCache.get(path) ?? null) : null;
+  });
   playbackSpeed = signal(DEFAULT_PLAYBACK_SPEED);
   // filterProcessed = signal(false); // Deprecated
   selectedTags = signal<Set<string>>(new Set());
@@ -129,13 +143,28 @@ export class State {
       });
     });
 
-    evtSource.addEventListener("processing_done", () => {
-      this.loadVideos(false); // Refresh to show updated status
-    });
+    const handleProcessedEvent = (evt: MessageEvent) => {
+      let processedPath: string | undefined;
+      try {
+        const parsed = JSON.parse(evt.data || "{}") as { path?: unknown };
+        if (typeof parsed.path === "string" && parsed.path.length > 0) {
+          processedPath = parsed.path;
+        }
+      } catch {
+        // Ignore empty or malformed SSE payloads
+      }
+      if (processedPath) {
+        this.resultsCache.delete(processedPath);
+      }
+      this.loadVideos(true);
+      if (processedPath && this.currentVideoPath.get() === processedPath) {
+        this.fetchResultsForPath(processedPath, { reportErrors: true });
+      }
+    };
 
-    evtSource.addEventListener("video_processed", () => {
-      this.loadVideos(false);
-    });
+    evtSource.addEventListener("processing_done", handleProcessedEvent);
+
+    evtSource.addEventListener("video_processed", handleProcessedEvent);
 
     evtSource.addEventListener("processing_complete", () => {
       this.processingJob.set(null);
@@ -209,11 +238,17 @@ export class State {
   }
 
   durationCache = new Map<string, number>();
-
-  // ...
+  private searchAbortController: AbortController | null = null;
+  private selectAbortController: AbortController | null = null;
 
   async loadVideos(reset = false) {
-    if (this.isLoading.get()) return;
+    if (!reset && this.isLoading.get()) return;
+    if (reset) {
+      this.searchAbortController?.abort();
+    }
+
+    const controller = new AbortController();
+    this.searchAbortController = controller;
     this.isLoading.set(true);
 
     try {
@@ -233,9 +268,16 @@ export class State {
       const res = await fetch("/api/videos/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.searchAbortController !== controller) {
+        await res.body?.cancel?.();
+        return;
+      }
+
       const data = await res.json() as VideosResponse;
+      if (this.searchAbortController !== controller) return;
 
       // Backend returns { items: [], total: ..., page: ..., limit: ... }
       const newItems = data.items;
@@ -265,23 +307,63 @@ export class State {
       // Fetch durations asynchronously
       this.fetchDurations(newItems);
     } catch (e) {
+      if (isAbortError(e)) return;
       console.error("Failed to fetch videos", e);
     } finally {
-      this.isLoading.set(false);
+      if (this.searchAbortController === controller) {
+        this.searchAbortController = null;
+        this.isLoading.set(false);
+      }
     }
   }
 
-
-
-  resultsCache = new Map<string, Result>();
+  private async fetchResultsForPath(
+    path: string,
+    options: { signal?: AbortSignal; reportErrors?: boolean } = {},
+  ): Promise<void> {
+    try {
+      const init: RequestInit | undefined = options.signal
+        ? { signal: options.signal }
+        : undefined;
+      const res = await fetch(`/api/results/${path}`, init);
+      if (!res.ok) {
+        await res.body?.cancel?.();
+        return;
+      }
+      try {
+        const data = await res.json();
+        this.resultsCache.set(path, data);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (options.reportErrors) {
+          console.error("Failed to parse JSON results", err);
+          if (this.currentVideoPath.get() === path) {
+            this.error.set(
+              `Result file corrupted for ${path}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            setTimeout(() => this.error.set(null), 5000);
+          }
+        }
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      if (options.reportErrors) {
+        console.error("Failed to load results", err);
+      }
+    }
+  }
 
   async selectVideo(path: string) {
-    this.currentVideoPath.set(path);
-    this.currentResults.set(null);
+    this.selectAbortController?.abort();
+    const controller = new AbortController();
+    this.selectAbortController = controller;
 
-    // Check cache first
+    this.currentVideoPath.set(path);
+
+    // Check cache first (currentResults derives synchronously from SignalMap)
     if (this.resultsCache.has(path)) {
-      this.currentResults.set(this.resultsCache.get(path)!);
       this.prefetchNeighbors(path);
       return;
     }
@@ -292,8 +374,13 @@ export class State {
     // If video not in currently loaded paginated slice, fetch its metadata from server
     if (!vid) {
       try {
-        const infoRes = await fetch(`/api/videos/info?path=${encodeURIComponent(path)}`);
-        if (infoRes.ok) {
+        const infoRes = await fetch(
+          `/api/videos/info?path=${encodeURIComponent(path)}`,
+          { signal: controller.signal },
+        );
+        if (!infoRes.ok) {
+          await infoRes.body?.cancel?.();
+        } else {
           const info = await infoRes.json() as Video;
           const currentList = this.videos.get();
           if (!currentList.some((v) => v.path === path)) {
@@ -301,32 +388,21 @@ export class State {
           }
           vid = info;
         }
-      } catch (e) {
-        console.warn("Failed to fetch video metadata for off-page item", e);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        console.warn("Failed to fetch video metadata for off-page item", err);
       }
+      if (controller.signal.aborted || this.currentVideoPath.get() !== path) return;
     }
 
     if (vid && vid.processed) {
-      try {
-        const res = await fetch(`/api/results/${path}`);
-        if (res.ok) {
-          try {
-            const data = await res.json();
-            // data = this.normalizeLegacyFormat(data); // Backend handles this now
-            this.resultsCache.set(path, data);
-            this.currentResults.set(data);
-          } catch (e) {
-            console.error("Failed to parse JSON results", e);
-            this.currentResults.set(null);
-            this.error.set(`Result file corrupted for ${path}: ${e instanceof Error ? e.message : String(e)}`);
-            setTimeout(() => this.error.set(null), 5000);
-          }
-        }
-      } catch (e) {
-        console.error("Failed to load results", e);
-      }
+      await this.fetchResultsForPath(path, {
+        signal: controller.signal,
+        reportErrors: true,
+      });
     }
 
+    if (controller.signal.aborted || this.currentVideoPath.get() !== path) return;
     this.prefetchNeighbors(path);
   }
 
@@ -351,16 +427,7 @@ export class State {
     const vid = videos.find(v => v.path === path);
     if (!vid || !vid.processed) return;
 
-    try {
-        const res = await fetch(`/api/results/${path}`);
-        if (res.ok) {
-            const data = await res.json();
-            // data = this.normalizeLegacyFormat(data);
-            this.resultsCache.set(path, data);
-        }
-    } catch {
-        // Ignore prefetch errors
-    }
+    await this.fetchResultsForPath(path, { reportErrors: false });
   }
 
   async deleteVideo(path: string) {
@@ -379,14 +446,17 @@ export class State {
     }
 
     await fetch(`/api/videos/${path}`, { method: "DELETE" });
+    this.resultsCache.delete(path);
+    this.durationCache.delete(path);
     await this.loadVideos(true);
 
     if (this.currentVideoPath.get() === path) {
       if (nextPath) {
         this.selectVideo(nextPath);
       } else {
+        this.selectAbortController?.abort();
+        this.selectAbortController = null;
         this.currentVideoPath.set(null);
-        this.currentResults.set(null);
         this.updateUrl();
       }
     }
@@ -553,7 +623,8 @@ export class State {
         }
       }
 
-      // Reload list to update status
+      // Reload list and invalidate stale cached results so re-processing shows fresh detections
+      this.resultsCache.delete(path);
       await this.loadVideos(true);
 
       // If this was the current video, reload its results
@@ -624,13 +695,16 @@ export class State {
         const err = await res.json();
         throw new Error(err.error || res.statusText);
       }
-      // Remove from local list to reflect immediate change
+      // Remove from local list and caches to reflect immediate change
+      this.resultsCache.delete(path);
+      this.durationCache.delete(path);
       const current = this.videos.get();
       this.videos.set(current.filter((v) => v.path !== path));
 
       if (this.currentVideoPath.get() === path) {
+        this.selectAbortController?.abort();
+        this.selectAbortController = null;
         this.currentVideoPath.set(null);
-        this.currentResults.set(null);
       }
     } catch (e: unknown) {
       alert("Move failed: " + (e instanceof Error ? e.message : String(e)));
