@@ -835,11 +835,19 @@ export class VideoDetail extends SignalWatcher(LitElement) {
             </sl-button>
           `}
 
-        <sl-button variant="warning" outline @click="${() =>
-          this.state.moveVideo(currentPath)}">
-          <sl-icon slot="prefix" name="cloud-upload"></sl-icon>
-          Move to Upload
-        </sl-button>
+        ${this.state.canMoveCurrentVideo.get()
+          ? html`
+            <sl-button
+              id="move-upload-btn"
+              variant="warning"
+              outline
+              @click="${() => this.state.moveVideo(currentPath)}"
+            >
+              <sl-icon slot="prefix" name="cloud-upload"></sl-icon>
+              Move to Upload
+            </sl-button>
+          `
+          : ""}
 
         <sl-button variant="danger" outline @click="${() =>
           this.state.deleteVideo(currentPath)}">

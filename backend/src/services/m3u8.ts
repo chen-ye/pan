@@ -15,9 +15,19 @@ export interface ParseResult {
 }
 
 export class M3u8Service {
+  private readonly dataDir: string;
   private inFlight = new Map<string, Promise<string | null>>();
   private initCache = new Map<string, Uint8Array>();
   private sidecarCache = new Map<string, string>();
+
+  constructor(options: { dataDir?: string } = {}) {
+    this.dataDir = options.dataDir ?? CONFIG.DATA_DIR;
+  }
+
+  invalidate(relVideoPath: string, fullVideoPath?: string): void {
+    this.sidecarCache.delete(relVideoPath);
+    this.initCache.delete(fullVideoPath ?? join(this.dataDir, relVideoPath));
+  }
 
   /**
    * Parses an fMP4 file to extract its initialization segment and fragment byte ranges.
@@ -508,16 +518,17 @@ export class M3u8Service {
     const cached = this.sidecarCache.get(relVideoPath);
     if (cached) return cached;
 
-    const fullVideoPath = join(CONFIG.DATA_DIR, relVideoPath);
+    const fullVideoPath = join(this.dataDir, relVideoPath);
     const sidecarPath = fullVideoPath + ".m3u8";
+    const expectedInitUri = `/api/videos/init?path=${encodeURIComponent(relVideoPath)}`;
 
     // 1. Try reading existing sidecar
     try {
       const content = await Deno.readTextFile(sidecarPath);
       if (content.length > 0) {
         let isValid = true;
-        // Invalidate legacy sidecars that don't use the video-only init segment endpoint
-        if (!content.includes("/api/videos/init")) {
+        // Invalidate legacy or relocated sidecars whose init URI does not match this video path
+        if (!content.includes(`#EXT-X-MAP:URI="${expectedInitUri}"`)) {
           isValid = false;
         }
 
@@ -572,8 +583,7 @@ export class M3u8Service {
         if (!parseResult) return null;
 
         const mediaUri = basename(relVideoPath);
-        const initUri = `/api/videos/init?path=${encodeURIComponent(relVideoPath)}`;
-        const m3u8Content = this.buildM3u8Content(parseResult, mediaUri, initUri);
+        const m3u8Content = this.buildM3u8Content(parseResult, mediaUri, expectedInitUri);
 
         // Write sidecar atomically using temporary file (catch write errors so playback works even if storage is read-only)
         try {

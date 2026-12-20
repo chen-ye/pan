@@ -1,7 +1,7 @@
 import { Router } from "@oak/oak";
 import { join } from "@std/path";
 import { CONFIG } from "./config.ts";
-import { libraryService } from "./services/library.ts";
+import { libraryService, MoveValidationError } from "./services/library.ts";
 import { metadataService } from "./services/metadata.ts";
 import { sseService } from "./services/sse.ts";
 import { processingService } from "./services/processing.ts";
@@ -154,10 +154,19 @@ router.delete("/api/videos/:path*", async (ctx) => {
 
 // 3. Move Video
 router.post("/api/videos/move", async (ctx) => {
-  const body = await ctx.request.body.json();
-  const videoPath = body.path;
-  if (!videoPath) {
-    ctx.throw(400, "Missing path");
+  let body: { path?: unknown };
+  try {
+    body = await ctx.request.body.json();
+  } catch {
+    ctx.response.status = 400;
+    ctx.response.body = { error: "Invalid JSON body" };
+    return;
+  }
+
+  const videoPath = body?.path;
+  if (typeof videoPath !== "string" || videoPath.length === 0) {
+    ctx.response.status = 400;
+    ctx.response.body = { error: "Missing path" };
     return;
   }
 
@@ -165,7 +174,13 @@ router.post("/api/videos/move", async (ctx) => {
     const newPath = await libraryService.moveVideo(videoPath);
     ctx.response.body = { success: true, newPath };
   } catch (e: unknown) {
-    ctx.response.status = 500;
+    if (e instanceof MoveValidationError) {
+      ctx.response.status = 400;
+    } else if (e instanceof Deno.errors.NotFound) {
+      ctx.response.status = 404;
+    } else {
+      ctx.response.status = 500;
+    }
     ctx.response.body = { error: e instanceof Error ? e.message : String(e) };
   }
 });

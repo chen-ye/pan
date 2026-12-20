@@ -4,6 +4,7 @@ import { CONFIG } from "../config.ts";
 import { normalizeLegacyFormat, Detection, DEFAULT_DETECTION_CATEGORIES } from "../utils.ts";
 import { buildDirTreeFromPaths, type DirNode } from "./files.ts";
 import { sseService } from "./sse.ts";
+import { m3u8Service } from "./m3u8.ts";
 import {
   LibraryStore,
   type LibraryStateCounts,
@@ -12,6 +13,51 @@ import {
 } from "./libraryStore.ts";
 
 export type { LibraryStateCounts, VideoEntry, VideoState };
+
+export class MoveValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MoveValidationError";
+  }
+}
+
+export function resolveMoveUploadDestination(relPath: string): string {
+  const segments = relPath.split("/");
+  if (
+    !relPath ||
+    relPath.startsWith("/") ||
+    relPath.includes("\\") ||
+    segments.some((segment) => segment === "" || segment === "." || segment === "..")
+  ) {
+    throw new MoveValidationError("Invalid path");
+  }
+  if (segments.length < 2) {
+    throw new MoveValidationError("Invalid source directory");
+  }
+  const topDir = segments[0];
+  if (topDir === "NVR-upload") {
+    throw new MoveValidationError("Video is already in NVR-upload");
+  }
+  if (!topDir.startsWith("NVR-") || topDir.length <= 4) {
+    throw new MoveValidationError("Invalid source directory");
+  }
+  return ["NVR-upload", ...segments.slice(1)].join("/");
+}
+
+function getLegacyJsonPath(fullVideoPath: string): string | null {
+  const dotIdx = fullVideoPath.lastIndexOf(".");
+  const slashIdx = Math.max(
+    fullVideoPath.lastIndexOf("/"),
+    fullVideoPath.lastIndexOf("\\"),
+  );
+  if (dotIdx <= slashIdx) return null;
+  const legacyPath = `${fullVideoPath.substring(0, dotIdx)}.json`;
+  return legacyPath === `${fullVideoPath}.json` ? null : legacyPath;
+}
+
+interface M3u8Invalidator {
+  invalidate(relVideoPath: string, fullVideoPath?: string): void;
+}
 
 export interface LibraryIndexStatus extends LibraryStateCounts {
   ready: boolean;
@@ -29,6 +75,8 @@ export class LibraryService {
   private byPath: Map<string, VideoEntry> = new Map();
   private store: LibraryStore | null = null;
   private readonly dbPath: string;
+  private readonly dataDir: string;
+  private readonly m3u8: M3u8Invalidator;
   private ready = false;
   private refreshing = false;
   private started = false;
@@ -42,8 +90,17 @@ export class LibraryService {
   private cachedDirTree: DirNode[] = [];
   private cachedDirTreeRevision = -1;
 
-  constructor(options: { dbPath?: string; autoStart?: boolean } = {}) {
+  constructor(
+    options: {
+      dbPath?: string;
+      dataDir?: string;
+      autoStart?: boolean;
+      m3u8?: M3u8Invalidator;
+    } = {},
+  ) {
     this.dbPath = options.dbPath ?? CONFIG.LIBRARY_DB_PATH;
+    this.dataDir = options.dataDir ?? CONFIG.DATA_DIR;
+    this.m3u8 = options.m3u8 ?? m3u8Service;
     if (options.autoStart) {
       this.start();
     }
@@ -65,7 +122,7 @@ export class LibraryService {
   private async initialize() {
     const store = this.getStore();
     try {
-      const migrated = await store.bootstrapFromLegacyJson(join(CONFIG.DATA_DIR, LEGACY_CACHE_FILE));
+      const migrated = await store.bootstrapFromLegacyJson(join(this.dataDir, LEGACY_CACHE_FILE));
       if (migrated > 0) {
         console.log(`Bootstrapped ${migrated} library entries from legacy JSON into SQLite.`);
       }
@@ -185,7 +242,7 @@ export class LibraryService {
         const entries: { path: string; name: string }[] = [];
         const jsonPaths = new Set<string>();
         try {
-          for await (const entry of walk(CONFIG.DATA_DIR)) {
+          for await (const entry of walk(this.dataDir)) {
             if (!entry.isFile) continue;
             if (this.isVideo(entry.name)) {
               entries.push({
@@ -206,7 +263,7 @@ export class LibraryService {
 
         // 2. Process metadata - FAST SCAN ONLY, statting sidecars only when present
         for (const entry of entries) {
-          const relPath = relative(CONFIG.DATA_DIR, entry.path);
+          const relPath = relative(this.dataDir, entry.path);
           let metadata: Partial<VideoEntry> = {};
 
           const cached = cachedMap.get(relPath) ?? this.byPath.get(relPath);
@@ -469,7 +526,7 @@ export class LibraryService {
     if (!relPath || relPath.includes("..")) return null;
     let entry = this.byPath.get(relPath) || this.library.find((video) => video.path === relPath);
     if (!entry) {
-      const fullPath = join(CONFIG.DATA_DIR, relPath);
+      const fullPath = join(this.dataDir, relPath);
       try {
         const info = await Deno.stat(fullPath);
         if (info.isFile && this.isVideo(relPath)) {
@@ -502,7 +559,7 @@ export class LibraryService {
     if (relPath.includes("..")) return null;
     let entry = this.byPath.get(relPath) || this.library.find((v) => v.path === relPath);
     if (!entry) {
-      const fullPath = join(CONFIG.DATA_DIR, relPath);
+      const fullPath = join(this.dataDir, relPath);
       try {
         const info = await Deno.stat(fullPath);
         if (info.isFile && this.isVideo(relPath)) {
@@ -542,15 +599,22 @@ export class LibraryService {
 
   async deleteVideo(relPath: string) {
     if (relPath.includes("..")) throw new Error("Invalid path");
-    const fullPath = join(CONFIG.DATA_DIR, relPath);
+    const fullPath = join(this.dataDir, relPath);
+    const legacyJsonPath = getLegacyJsonPath(fullPath);
 
     await Deno.remove(fullPath);
     try {
       await Deno.remove(fullPath + ".json");
     } catch { /* JSON may not exist */ }
+    if (legacyJsonPath) {
+      try {
+        await Deno.remove(legacyJsonPath);
+      } catch { /* Legacy JSON may not exist */ }
+    }
     try {
       await Deno.remove(fullPath + ".m3u8");
     } catch { /* m3u8 may not exist */ }
+    this.m3u8.invalidate(relPath, fullPath);
 
     this.library = this.library.filter((v) => v.path !== relPath);
     this.byPath.delete(relPath);
@@ -559,20 +623,13 @@ export class LibraryService {
   }
 
   async moveVideo(relPath: string): Promise<string> {
-    if (relPath.includes("..")) throw new Error("Invalid path");
-
-    let destRelPath = "";
-    if (relPath.startsWith("NVR-blank/")) {
-      destRelPath = relPath.replace("NVR-blank/", "NVR-upload/");
-    } else if (relPath.startsWith("NVR-unprocessed/")) {
-      destRelPath = relPath.replace("NVR-unprocessed/", "NVR-upload/");
-    } else {
-      throw new Error("Invalid source directory");
-    }
+    const destRelPath = resolveMoveUploadDestination(relPath);
 
     const existing = this.byPath.get(relPath);
-    const fullSrcPath = join(CONFIG.DATA_DIR, relPath);
-    const fullDestPath = join(CONFIG.DATA_DIR, destRelPath);
+    const fullSrcPath = join(this.dataDir, relPath);
+    const fullDestPath = join(this.dataDir, destRelPath);
+    const legacySrcJson = getLegacyJsonPath(fullSrcPath);
+    const legacyDestJson = getLegacyJsonPath(fullDestPath);
 
     await ensureDir(dirname(fullDestPath));
     await Deno.rename(fullSrcPath, fullDestPath);
@@ -580,9 +637,20 @@ export class LibraryService {
     try {
       await Deno.rename(fullSrcPath + ".json", fullDestPath + ".json");
     } catch { /* JSON may not exist */ }
+    if (legacySrcJson && legacyDestJson) {
+      try {
+        await Deno.rename(legacySrcJson, legacyDestJson);
+      } catch { /* Legacy JSON may not exist */ }
+    }
+    // Remove stale .m3u8 sidecars so playback regenerates init URIs for the destination path
     try {
-      await Deno.rename(fullSrcPath + ".m3u8", fullDestPath + ".m3u8");
+      await Deno.remove(fullSrcPath + ".m3u8");
     } catch { /* m3u8 may not exist */ }
+    try {
+      await Deno.remove(fullDestPath + ".m3u8");
+    } catch { /* m3u8 may not exist */ }
+    this.m3u8.invalidate(relPath, fullSrcPath);
+    this.m3u8.invalidate(destRelPath, fullDestPath);
 
     let destSize = existing?.size ?? 0;
     let destMtime = existing?.mtime ?? Date.now();

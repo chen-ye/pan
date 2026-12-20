@@ -3,6 +3,7 @@ import { SignalMap } from "signal-utils/map";
 import { effect } from "signal-utils/subtle/microtask-effect";
 import type SlButton from "@shoelace-style/shoelace/dist/components/button/button.js";
 import type { GpuStats, Result, TreeNode, Video } from "./types.ts";
+import { canMoveToUpload } from "./utils/video-path.ts";
 
 interface LegacyAnnotation {
   img_id?: string;
@@ -58,6 +59,10 @@ export class State {
   currentResults = computed<Result | null>(() => {
     const path = this.currentVideoPath.get();
     return path ? (this.resultsCache.get(path) ?? null) : null;
+  });
+  canMoveCurrentVideo = computed<boolean>(() => {
+    const path = this.currentVideoPath.get();
+    return path !== null && canMoveToUpload(path);
   });
   playbackSpeed = signal(DEFAULT_PLAYBACK_SPEED);
   // filterProcessed = signal(false); // Deprecated
@@ -692,7 +697,7 @@ export class State {
         body: JSON.stringify({ path }),
       });
       if (!res.ok) {
-        const err = await res.json();
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || res.statusText);
       }
       // Remove from local list and caches to reflect immediate change

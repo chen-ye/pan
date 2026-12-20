@@ -1,7 +1,8 @@
 import { assertEquals, assertNotEquals } from "@std/assert";
-import { join } from "@std/path";
+import { ensureDir } from "@std/fs";
+import { dirname, join } from "@std/path";
 import { CONFIG } from "../src/config.ts";
-import { m3u8Service } from "../src/services/m3u8.ts";
+import { M3u8Service, m3u8Service } from "../src/services/m3u8.ts";
 
 function makeBox(tag: string, payload: Uint8Array): Uint8Array {
   const box = new Uint8Array(8 + payload.length);
@@ -235,8 +236,53 @@ Deno.test("M3u8Service - getOrGenerateSidecar generates, caches, and invalidates
       // ignore
     }
   }
+});Deno.test("M3u8Service - invalidates relocated sidecar with stale init path and supports invalidate()", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "pan_m3u8_relocate_" });
+  const service = new M3u8Service({ dataDir: tempDir });
+  const oldRelPath = "NVR-unknown/Backyard/clip.mp4";
+  const newRelPath = "NVR-upload/Backyard/clip.mp4";
+  const fullNewPath = join(tempDir, newRelPath);
+  const sidecarPath = `${fullNewPath}.m3u8`;
+
+  try {
+    await ensureDir(dirname(fullNewPath));
+    await Deno.writeFile(fullNewPath, createSyntheticFmp4(2, 1000));
+
+    const staleInitUri = `/api/videos/init?path=${encodeURIComponent(oldRelPath)}`;
+    const expectedInitUri = `/api/videos/init?path=${encodeURIComponent(newRelPath)}`;
+    const stalePlaylist = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:7",
+      "#EXT-X-TARGETDURATION:1",
+      "#EXT-X-MEDIA-SEQUENCE:0",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      `#EXT-X-MAP:URI="${staleInitUri}"`,
+      "#EXT-X-ENDLIST",
+      "",
+    ].join("\n");
+    await Deno.writeTextFile(sidecarPath, stalePlaylist);
+
+    const regenerated = await service.getOrGenerateSidecar(newRelPath);
+    assertNotEquals(regenerated, null);
+    assertEquals(regenerated!.includes(`#EXT-X-MAP:URI="${expectedInitUri}"`), true);
+    assertEquals(regenerated!.includes(staleInitUri), false);
+
+    const onDisk = await Deno.readTextFile(sidecarPath);
+    assertEquals(onDisk, regenerated);
+
+    // Overwrite sidecar with stale content; without invalidate() cache returns regenerated
+    await Deno.writeTextFile(sidecarPath, stalePlaylist);
+    const cached = await service.getOrGenerateSidecar(newRelPath);
+    assertEquals(cached, regenerated);
+
+    // After invalidate(), stale on-disk sidecar is re-read, rejected, and regenerated
+    service.invalidate(newRelPath, fullNewPath);
+    const afterInvalidate = await service.getOrGenerateSidecar(newRelPath);
+    assertNotEquals(afterInvalidate, null);
+    assertEquals(afterInvalidate!.includes(`#EXT-X-MAP:URI="${expectedInitUri}"`), true);
+    assertEquals(afterInvalidate!.includes(staleInitUri), false);
+    assertEquals(await Deno.readTextFile(sidecarPath), afterInvalidate);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
 });
-
-
-
-
