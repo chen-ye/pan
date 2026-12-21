@@ -405,12 +405,24 @@ export class VideoDetail extends SignalWatcher(LitElement) {
     });
   }
 
-  override disconnectedCallback() {
-    super.disconnectedCallback();
+  private teardownVideoMedia() {
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;
     }
+    const video = this.shadowRoot?.querySelector("#main-video") as HTMLVideoElement | null;
+    if (video) {
+      video.onerror = null;
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    this.lastVideoPath = null;
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    this.teardownVideoMedia();
     if (this.animReq) {
       cancelAnimationFrame(this.animReq);
       this.animReq = undefined;
@@ -640,12 +652,10 @@ export class VideoDetail extends SignalWatcher(LitElement) {
 
   override updated() {
     const currentPath = this.state?.currentVideoPath.get();
-    if (!currentPath) {
-      if (this.hls) {
-        this.hls.destroy();
-        this.hls = null;
-      }
-      this.lastVideoPath = null;
+    const isMutatingCurrent =
+      Boolean(currentPath) && this.state?.mutatingVideoPath.get() === currentPath;
+    if (!currentPath || isMutatingCurrent) {
+      this.teardownVideoMedia();
       return;
     }
 
@@ -681,6 +691,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
 
     const vidData = this.state.videos.get().find((v) => v.path === currentPath);
     const isProcessed = vidData && vidData.processed;
+    const isMutatingCurrent = this.state.mutatingVideoPath.get() === currentPath;
 
     const results = this.state.currentResults.get();
     const resultDetections = results?.detections ?? [];
@@ -712,7 +723,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
             >
             </video>
             <canvas id="overlay-canvas"></canvas>
-            ${this.showChrono
+            ${this.showChrono && !isMutatingCurrent
               ? keyed(
                 currentPath,
                 html`
@@ -742,7 +753,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
           @pointerleave="${this.onScrubPointerLeave}"
         >
           <div class="filmstrip-clip">
-            ${!this.filmstripError
+            ${!this.filmstripError && !isMutatingCurrent
               ? keyed(
                 currentPath,
                 html`
@@ -841,6 +852,8 @@ export class VideoDetail extends SignalWatcher(LitElement) {
               id="move-upload-btn"
               variant="warning"
               outline
+              ?disabled="${isMutatingCurrent}"
+              ?loading="${isMutatingCurrent}"
               @click="${() => this.state.moveVideo(currentPath)}"
             >
               <sl-icon slot="prefix" name="cloud-upload"></sl-icon>
@@ -849,8 +862,14 @@ export class VideoDetail extends SignalWatcher(LitElement) {
           `
           : ""}
 
-        <sl-button variant="danger" outline @click="${() =>
-          this.state.deleteVideo(currentPath)}">
+        <sl-button
+          id="delete-video-btn"
+          variant="danger"
+          outline
+          ?disabled="${isMutatingCurrent}"
+          ?loading="${isMutatingCurrent}"
+          @click="${() => this.state.deleteVideo(currentPath)}"
+        >
           <sl-icon slot="prefix" name="trash"></sl-icon>
           Delete
         </sl-button>
@@ -919,7 +938,7 @@ export class VideoDetail extends SignalWatcher(LitElement) {
               ` : ""}
             ` : ""}
 
-            ${resultDetections.length > 0
+            ${resultDetections.length > 0 && !isMutatingCurrent
               ? html`
                 <h3 style="margin-top: var(--sl-spacing-medium);">
                   Detection Snapshots (${Math.min(resultDetections.length, 30)}${resultDetections.length > 30 ? ` of ${resultDetections.length}` : ""})

@@ -2,6 +2,7 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { dirname, join } from "@std/path";
 import {
+  createThumbnailQuiescer,
   LibraryService,
   MoveValidationError,
   resolveMoveUploadDestination,
@@ -83,12 +84,23 @@ Deno.test("LibraryService.moveVideo - moves video and JSON sidecars, removes sta
   const tempDir = await Deno.makeTempDir({ prefix: "pan_move_test_" });
   const dbPath = join(tempDir, "library.db");
   const invalidated: Array<{ relPath: string; fullPath?: string }> = [];
+  const quiesceEvents: string[] = [];
   const service = new LibraryService({
     dbPath,
     dataDir: tempDir,
     m3u8: {
       invalidate(relVideoPath: string, fullVideoPath?: string) {
         invalidated.push({ relPath: relVideoPath, fullPath: fullVideoPath });
+      },
+    },
+    quiescer: {
+      quiesce(relPath: string) {
+        quiesceEvents.push(`quiesce:${relPath}`);
+        return Promise.resolve();
+      },
+      release(relPath: string) {
+        quiesceEvents.push(`release:${relPath}`);
+        return Promise.resolve();
       },
     },
   });
@@ -140,6 +152,10 @@ Deno.test("LibraryService.moveVideo - moves video and JSON sidecars, removes sta
       { relPath: srcRelPath, fullPath: fullSrcPath },
       { relPath: destRelPath, fullPath: fullDestPath },
     ]);
+    assertEquals(quiesceEvents, [
+      `quiesce:${srcRelPath}`,
+      `release:${srcRelPath}`,
+    ]);
 
     // In-memory library state updated
     const videos = service.getVideos();
@@ -160,14 +176,151 @@ Deno.test("LibraryService.moveVideo - moves video and JSON sidecars, removes sta
       verifyStore.close();
     }
 
-    // Moving again from NVR-upload is rejected
+    // Moving again from NVR-upload is rejected without calling quiesce
+    quiesceEvents.length = 0;
     await assertRejects(
       () => service.moveVideo(destRelPath),
       MoveValidationError,
       "Video is already in NVR-upload",
     );
+    assertEquals(quiesceEvents, []);
   } finally {
     service.close();
     await Deno.remove(tempDir, { recursive: true });
   }
+});
+
+Deno.test("LibraryService.moveVideo - releases quiesce when source file is missing", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "pan_move_missing_" });
+  const dbPath = join(tempDir, "library.db");
+  const quiesceEvents: string[] = [];
+  const service = new LibraryService({
+    dbPath,
+    dataDir: tempDir,
+    m3u8: { invalidate() {} },
+    quiescer: {
+      quiesce(relPath: string) {
+        quiesceEvents.push(`quiesce:${relPath}`);
+        return Promise.resolve();
+      },
+      release(relPath: string) {
+        quiesceEvents.push(`release:${relPath}`);
+        return Promise.resolve();
+      },
+    },
+  });
+
+  try {
+    const missingPath = "NVR-unprocessed/Backyard/missing.mp4";
+    await assertRejects(
+      () => service.moveVideo(missingPath),
+      Deno.errors.NotFound,
+    );
+    assertEquals(quiesceEvents, [
+      `quiesce:${missingPath}`,
+      `release:${missingPath}`,
+    ]);
+  } finally {
+    service.close();
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("LibraryService.deleteVideo - quiesces before remove and releases on success and failure", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "pan_delete_quiesce_" });
+  const dbPath = join(tempDir, "library.db");
+  const targetRelPath = "NVR-unprocessed/Backyard/clip.mp4";
+  const targetFullPath = join(tempDir, targetRelPath);
+  const events: string[] = [];
+
+  const service = new LibraryService({
+    dbPath,
+    dataDir: tempDir,
+    m3u8: { invalidate() {} },
+    quiescer: {
+      async quiesce(relPath: string) {
+        events.push(`quiesce:${relPath}:exists=${await exists(targetFullPath)}`);
+      },
+      async release(relPath: string) {
+        events.push(`release:${relPath}:exists=${await exists(targetFullPath)}`);
+      },
+    },
+  });
+
+  try {
+    await ensureDir(dirname(targetFullPath));
+    await Deno.writeTextFile(targetFullPath, "bytes");
+
+    await service.deleteVideo(targetRelPath);
+    assertEquals(events, [
+      `quiesce:${targetRelPath}:exists=true`,
+      `release:${targetRelPath}:exists=false`,
+    ]);
+
+    events.length = 0;
+    await assertRejects(
+      () => service.deleteVideo(targetRelPath),
+      Deno.errors.NotFound,
+    );
+    assertEquals(events, [
+      `quiesce:${targetRelPath}:exists=false`,
+      `release:${targetRelPath}:exists=false`,
+    ]);
+  } finally {
+    service.close();
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("createThumbnailQuiescer - sends POST cancel/release payloads and swallows errors", async () => {
+  const requests: Array<{ url: string; method?: string; body?: unknown }> = [];
+  let cancelCount = 0;
+
+  const quiescer = createThumbnailQuiescer("http://thumbnail:8080/", (input, init) => {
+    const bodyText = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({
+      url: String(input),
+      method: init?.method,
+      body: bodyText ? JSON.parse(bodyText) : undefined,
+    });
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}"));
+        controller.close();
+      },
+      cancel() {
+        cancelCount += 1;
+      },
+    });
+    return Promise.resolve(new Response(stream, { status: 200 }));
+  });
+
+  await quiescer.quiesce("NVR-unprocessed/Backyard/clip.mp4");
+  await quiescer.release("NVR-unprocessed/Backyard/clip.mp4");
+
+  assertEquals(requests, [
+    {
+      url: "http://thumbnail:8080/cancel",
+      method: "POST",
+      body: {
+        path: "NVR-unprocessed/Backyard/clip.mp4",
+        hold_seconds: 10,
+        drain_timeout: 2,
+      },
+    },
+    {
+      url: "http://thumbnail:8080/cancel/release",
+      method: "POST",
+      body: {
+        path: "NVR-unprocessed/Backyard/clip.mp4",
+      },
+    },
+  ]);
+  assertEquals(cancelCount, 2);
+
+  const failingQuiescer = createThumbnailQuiescer("http://thumbnail:8080", () => {
+    return Promise.reject(new Error("connection refused"));
+  });
+  await failingQuiescer.quiesce("NVR-unprocessed/Backyard/clip.mp4");
+  await failingQuiescer.release("NVR-unprocessed/Backyard/clip.mp4");
 });

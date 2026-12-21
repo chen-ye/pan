@@ -4,6 +4,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -69,7 +70,7 @@ def test_health_tracks_user_activity_and_ignores_seed_requests(
     fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10FRAME"
     mock_proc = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", return_value=mock_proc):
+    with patch.object(thumb_srv, "_run_subprocess", return_value=mock_proc):
         conn = http.client.HTTPConnection(running_server)
         conn.request(
             "GET",
@@ -132,7 +133,7 @@ def test_health_reports_active_summaries_while_in_flight(
         except Exception as exc:  # noqa: BLE001
             worker_errors.append(exc)
 
-    with patch("subprocess.run", side_effect=blocking_run):
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=blocking_run):
         thread = threading.Thread(target=fire_chrono, daemon=True)
         thread.start()
         assert started_evt.wait(timeout=3)
@@ -184,7 +185,7 @@ def test_successful_thumbnail_generation(running_server: str) -> None:
     mock_proc.returncode = 0
     mock_proc.stdout = fake_jpeg
 
-    with patch("subprocess.run", return_value=mock_proc) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", return_value=mock_proc) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&time=12.5&bbox=0.1,0.2,0.3,0.4&size=320")
         resp = conn.getresponse()
@@ -215,7 +216,7 @@ def test_gpu_decode_failure_falls_back_to_cpu(running_server: str) -> None:
     gpu_fail = MagicMock(returncode=1, stdout=b"", stderr=b"CUDA driver error: out of memory")
     cpu_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[gpu_fail, cpu_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[gpu_fail, cpu_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&time=12.5&size=320")
         resp = conn.getresponse()
@@ -227,8 +228,9 @@ def test_gpu_decode_failure_falls_back_to_cpu(running_server: str) -> None:
 
 def test_gpu_timeout_and_cpu_failure_returns_500(running_server: str) -> None:
     cpu_fail = MagicMock(returncode=1, stdout=b"", stderr=b"Invalid data")
-    with patch(
-        "subprocess.run",
+    with patch.object(
+        thumb_srv,
+        "_run_subprocess",
         side_effect=[subprocess.TimeoutExpired(cmd="ffmpeg", timeout=5), cpu_fail],
     ) as mock_run:
         conn = http.client.HTTPConnection(running_server)
@@ -252,7 +254,7 @@ def test_chrono_mode_builds_11_input_tmedian_maskedmerge_pipeline(running_server
     probe_ok = MagicMock(returncode=0, stdout=b"300.0\n", stderr=b"")
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -278,7 +280,7 @@ def test_chrono_mode_short_video_falls_back_to_midpoint_frame(running_server: st
     probe_ok = MagicMock(returncode=0, stdout=b"4.0\n", stderr=b"")
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -298,7 +300,7 @@ def test_filmstrip_mode_builds_10x1_zero_padding_ribbon(running_server: str) -> 
     probe_ok = MagicMock(returncode=0, stdout=b"100.0\n", stderr=b"")
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=filmstrip")
         resp = conn.getresponse()
@@ -317,7 +319,7 @@ def test_filmstrip_mode_builds_10x1_zero_padding_ribbon(running_server: str) -> 
 def test_summary_aborts_when_client_socket_disconnected(running_server: str) -> None:
     with (
         patch.object(thumb_srv.ThumbnailHandler, "_is_client_disconnected", return_value=True),
-        patch("subprocess.run") as mock_run,
+        patch.object(thumb_srv, "_run_subprocess") as mock_run,
     ):
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono")
@@ -390,7 +392,7 @@ def test_chrono_mode_fmp4_scans_full_clip_and_slices_winning_gops_without_ffprob
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch("subprocess.run", side_effect=fake_ffmpeg_run) as mock_run,
+        patch.object(thumb_srv, "_run_subprocess", side_effect=fake_ffmpeg_run) as mock_run,
     ):
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=320")
@@ -492,7 +494,7 @@ def test_extract_fmp4_fragments_by_index_and_sidecar_pinning(
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch("subprocess.run", side_effect=fake_run),
+        patch.object(thumb_srv, "_run_subprocess", side_effect=fake_run),
     ):
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=chrono&size=320")
@@ -549,8 +551,9 @@ def test_chrono_mode_fmp4_gpu_failure_falls_back_to_cpu(
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch(
-            "subprocess.run",
+        patch.object(
+            thumb_srv,
+            "_run_subprocess",
             side_effect=[gpu_err, pass1_cpu_ok, pass2_gpu_err, pass2_cpu_ok],
         ) as mock_run,
     ):
@@ -590,7 +593,7 @@ def test_chrono_mode_pins_sidecar_detection_timestamps(
     probe_ok = MagicMock(returncode=0, stdout=b"960.0\n", stderr=b"")
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -613,7 +616,7 @@ def test_filmstrip_mode_fmp4_uses_single_concatenated_gpu_stream(
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
         patch.object(thumb_srv, "FMP4_SLICE_WINDOW_BYTES", 16384, create=True),
-        patch("subprocess.run", return_value=ffmpeg_ok) as mock_run,
+        patch.object(thumb_srv, "_run_subprocess", return_value=ffmpeg_ok) as mock_run,
     ):
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", f"/thumbnail?path={fmp4_rel}&mode=filmstrip")
@@ -642,7 +645,7 @@ def test_probe_duration_reads_shared_metadata_json_before_ffprobe(
     fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10META"
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", return_value=ffmpeg_ok) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", return_value=ffmpeg_ok) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -673,8 +676,9 @@ def test_chrono_mode_fmp4_pass2_empty_falls_back_to_indexed_chrono(
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch(
-            "subprocess.run",
+        patch.object(
+            thumb_srv,
+            "_run_subprocess",
             side_effect=[pass1_ok, pass2_gpu_empty, pass2_cpu_empty, probe_ok, indexed_ok],
         ) as mock_run,
     ):
@@ -708,8 +712,9 @@ def test_chrono_mode_uses_15_frames_for_detail_and_11_for_sidebar(
 
     with (
         patch.object(thumb_srv, "FMP4_MIN_SLICE_BYTES", 1024, create=True),
-        patch(
-            "subprocess.run",
+        patch.object(
+            thumb_srv,
+            "_run_subprocess",
             side_effect=[pass1_ok, pass2_ok, pass1_ok, pass2_ok],
         ) as mock_run,
     ):
@@ -742,7 +747,7 @@ def test_chrono_mode_short_clip_clamps_sample_count_and_tail_span(running_server
     probe_ok = MagicMock(returncode=0, stdout=b"9.984\n", stderr=b"")
     ffmpeg_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, ffmpeg_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=1280")
         resp = conn.getresponse()
@@ -772,7 +777,7 @@ def test_chrono_mode_falls_back_to_frame_zero_when_midpoint_or_indexed_fails(
     midpoint_empty = MagicMock(returncode=69, stdout=b"", stderr=b"Nothing was written into output file")
     frame_zero_ok = MagicMock(returncode=0, stdout=fake_jpeg, stderr=b"")
 
-    with patch("subprocess.run", side_effect=[probe_ok, midpoint_empty, frame_zero_ok]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, midpoint_empty, frame_zero_ok]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -803,7 +808,7 @@ def test_chrono_mode_unplayable_media_returns_422(running_server: str) -> None:
         ),
     )
 
-    with patch("subprocess.run", side_effect=[probe_ok, midpoint_fail, frame_zero_corrupt]) as mock_run:
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, midpoint_fail, frame_zero_corrupt]) as mock_run:
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
@@ -822,10 +827,203 @@ def test_chrono_mode_transient_io_error_returns_500(running_server: str) -> None
         stderr=b"Input/output error while decoding stream (Invalid NAL unit size)",
     )
 
-    with patch("subprocess.run", side_effect=[probe_ok, midpoint_fail, frame_zero_io_err]):
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=[probe_ok, midpoint_fail, frame_zero_io_err]):
         conn = http.client.HTTPConnection(running_server)
         conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=chrono&size=320")
         resp = conn.getresponse()
         assert resp.status == 500
         resp.read()
+        conn.close()
+
+
+def test_cancel_terminates_real_in_flight_subprocess_and_drains(
+    running_server: str,
+) -> None:
+    rel_path = "Backyard/2025/08/11/test.mp4"
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10AFTERRELEASE"
+    status_holder: list[int] = []
+    errors: list[Exception] = []
+    cpu_called = threading.Event()
+    orig_run = thumb_srv._run_subprocess
+
+    def sleep_on_gpu_only(
+        cmd: list[str],
+        *,
+        rel_path: str,
+        timeout: float,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "-hwaccel" in cmd:
+            return orig_run(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                rel_path=rel_path,
+                timeout=timeout,
+            )
+        cpu_called.set()
+        return subprocess.CompletedProcess(cmd, 0, fake_jpeg, b"")
+
+    def fire_thumbnail() -> None:
+        try:
+            conn = http.client.HTTPConnection(running_server)
+            conn.request("GET", f"/thumbnail?path={rel_path}&mode=frame&time=1.0&size=320")
+            resp = conn.getresponse()
+            resp.read()
+            status_holder.append(resp.status)
+            conn.close()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    with patch.object(thumb_srv, "_run_subprocess", side_effect=sleep_on_gpu_only):
+        worker = threading.Thread(target=fire_thumbnail, daemon=True)
+        worker.start()
+
+        wait_deadline = time.monotonic() + 3.0
+        while time.monotonic() < wait_deadline:
+            with thumb_srv.PATH_OPS_COND:
+                if thumb_srv.ACTIVE_PATH_PROCS.get(rel_path):
+                    break
+            time.sleep(0.02)
+        else:
+            pytest.fail("Timed out waiting for active subprocess to register")
+
+        start = time.monotonic()
+        cancel_conn = http.client.HTTPConnection(running_server)
+        cancel_body = json.dumps({"path": rel_path, "hold_seconds": 10.0, "drain_timeout": 2.0})
+        cancel_conn.request(
+            "POST",
+            "/cancel",
+            body=cancel_body,
+            headers={"Content-Type": "application/json"},
+        )
+        cancel_resp = cancel_conn.getresponse()
+        cancel_payload = json.loads(cancel_resp.read().decode("utf-8"))
+        elapsed = time.monotonic() - start
+        cancel_conn.close()
+
+        assert cancel_resp.status == 200
+        assert cancel_payload["cancelled"] >= 1
+        assert cancel_payload["drained"] is True
+        assert cancel_payload["remaining_ops"] == 0
+        assert elapsed < 2.0
+
+        worker.join(timeout=3.0)
+        assert not errors
+        assert status_holder == [503]
+        assert not cpu_called.is_set()
+
+    # Subsequent request during hold returns 503 immediately without spawning a subprocess
+    with patch.object(thumb_srv, "_run_subprocess") as mock_run:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={rel_path}&mode=frame&time=1.0&size=320")
+        held_resp = conn.getresponse()
+        held_resp.read()
+        conn.close()
+        assert held_resp.status == 503
+        assert mock_run.call_count == 0
+
+    # Release clears hold so subsequent requests succeed
+    release_conn = http.client.HTTPConnection(running_server)
+    release_conn.request(
+        "POST",
+        "/cancel/release",
+        body=json.dumps({"path": rel_path}),
+        headers={"Content-Type": "application/json"},
+    )
+    release_resp = release_conn.getresponse()
+    release_payload = json.loads(release_resp.read().decode("utf-8"))
+    release_conn.close()
+    assert release_resp.status == 200
+    assert release_payload == {"released": True}
+
+    ok_proc = subprocess.CompletedProcess(["ffmpeg"], 0, fake_jpeg, b"")
+    with patch.object(thumb_srv, "_run_subprocess", return_value=ok_proc) as mock_run:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={rel_path}&mode=frame&time=1.0&size=320")
+        ok_resp = conn.getresponse()
+        assert ok_resp.status == 200
+        assert ok_resp.read() == fake_jpeg
+        conn.close()
+        assert mock_run.call_count == 1
+
+
+def test_cpu_fallback_decode_is_bounded_by_semaphore(running_server: str) -> None:
+    rel_path = "Backyard/2025/08/11/test.mp4"
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10CPUONLY"
+    busy_gpu_sem = threading.BoundedSemaphore(1)
+    assert busy_gpu_sem.acquire(blocking=False)
+    cpu_sem = threading.BoundedSemaphore(2)
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    two_running = threading.Event()
+    release_cpu = threading.Event()
+    statuses: list[int] = []
+
+    def blocking_cpu(
+        cmd: list[str],
+        *,
+        rel_path: str,
+        timeout: float,
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            if active >= 2:
+                two_running.set()
+        try:
+            release_cpu.wait(timeout=3.0)
+            return subprocess.CompletedProcess(cmd, 0, fake_jpeg, b"")
+        finally:
+            with lock:
+                active -= 1
+
+    def fire_request() -> None:
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", f"/thumbnail?path={rel_path}&mode=frame&time=1.0&size=320")
+        resp = conn.getresponse()
+        resp.read()
+        with lock:
+            statuses.append(resp.status)
+        conn.close()
+
+    with (
+        patch.object(thumb_srv, "DECODE_SEMAPHORE", busy_gpu_sem),
+        patch.object(thumb_srv, "DECODE_TIMEOUT", 0.01),
+        patch.object(thumb_srv, "CPU_DECODE_SEMAPHORE", cpu_sem),
+        patch.object(thumb_srv, "CPU_DECODE_TIMEOUT", 0.1),
+        patch.object(thumb_srv, "_run_subprocess", side_effect=blocking_cpu),
+    ):
+        threads = [threading.Thread(target=fire_request, daemon=True) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        assert two_running.wait(timeout=2.0)
+        wait_deadline = time.monotonic() + 2.0
+        while time.monotonic() < wait_deadline:
+            with lock:
+                if len(statuses) >= 2:
+                    break
+            time.sleep(0.02)
+        release_cpu.set()
+        for thread in threads:
+            thread.join(timeout=3.0)
+
+    assert max_active == 2
+    assert sorted(statuses) == [200, 200, 503, 503]
+
+
+def test_frame_decode_aborts_before_cpu_fallback_when_client_disconnected(
+    running_server: str,
+) -> None:
+    with (
+        patch.object(thumb_srv.ThumbnailHandler, "_is_client_disconnected", return_value=True),
+        patch.object(thumb_srv, "_run_subprocess") as mock_run,
+    ):
+        conn = http.client.HTTPConnection(running_server)
+        conn.request("GET", "/thumbnail?path=Backyard/2025/08/11/test.mp4&mode=frame&time=1.0&size=320")
+        try:
+            conn.getresponse()
+        except http.client.RemoteDisconnected:
+            pass
+        assert mock_run.call_count == 0
         conn.close()

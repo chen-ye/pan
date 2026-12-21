@@ -64,6 +64,7 @@ export class State {
     const path = this.currentVideoPath.get();
     return path !== null && canMoveToUpload(path);
   });
+  mutatingVideoPath = signal<string | null>(null);
   playbackSpeed = signal(DEFAULT_PLAYBACK_SPEED);
   // filterProcessed = signal(false); // Deprecated
   selectedTags = signal<Set<string>>(new Set());
@@ -435,7 +436,18 @@ export class State {
     await this.fetchResultsForPath(path, { reportErrors: false });
   }
 
+  private async releaseActiveMediaForMutation(path: string): Promise<void> {
+    this.mutatingVideoPath.set(path);
+    if (this.currentVideoPath.get() === path) {
+      this.selectAbortController?.abort();
+      this.selectAbortController = null;
+    }
+    // Allow Lit SignalWatcher microtask update to tear down <video>/Hls/<img> before mutating
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
   async deleteVideo(path: string) {
+    if (this.mutatingVideoPath.get() !== null) return;
     if (!confirm(`Delete ${path}?`)) return;
 
     // Calculate next video before deletion
@@ -450,19 +462,32 @@ export class State {
       }
     }
 
-    await fetch(`/api/videos/${path}`, { method: "DELETE" });
-    this.resultsCache.delete(path);
-    this.durationCache.delete(path);
-    await this.loadVideos(true);
+    try {
+      await this.releaseActiveMediaForMutation(path);
+      const res = await fetch(`/api/videos/${path}`, { method: "DELETE" });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error || res.statusText);
+      }
+      this.resultsCache.delete(path);
+      this.durationCache.delete(path);
+      await this.loadVideos(true);
 
-    if (this.currentVideoPath.get() === path) {
-      if (nextPath) {
-        this.selectVideo(nextPath);
-      } else {
-        this.selectAbortController?.abort();
-        this.selectAbortController = null;
-        this.currentVideoPath.set(null);
-        this.updateUrl();
+      if (this.currentVideoPath.get() === path) {
+        if (nextPath) {
+          this.selectVideo(nextPath);
+        } else {
+          this.selectAbortController?.abort();
+          this.selectAbortController = null;
+          this.currentVideoPath.set(null);
+          this.updateUrl();
+        }
+      }
+    } catch (e: unknown) {
+      alert("Delete failed: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      if (this.mutatingVideoPath.get() === path) {
+        this.mutatingVideoPath.set(null);
       }
     }
   }
@@ -689,8 +714,10 @@ export class State {
   }
 
   async moveVideo(path: string) {
+    if (this.mutatingVideoPath.get() !== null) return;
     if (!confirm(`Move ${path} to NVR-upload?`)) return;
     try {
+      await this.releaseActiveMediaForMutation(path);
       const res = await fetch("/api/videos/move", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -713,6 +740,10 @@ export class State {
       }
     } catch (e: unknown) {
       alert("Move failed: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      if (this.mutatingVideoPath.get() === path) {
+        this.mutatingVideoPath.set(null);
+      }
     }
   }
 

@@ -59,6 +59,57 @@ interface M3u8Invalidator {
   invalidate(relVideoPath: string, fullVideoPath?: string): void;
 }
 
+export interface PathReaderQuiescer {
+  quiesce(relPath: string): Promise<void>;
+  release(relPath: string): Promise<void>;
+}
+
+export function createThumbnailQuiescer(
+  thumbnailUrl: string,
+  fetchFn: typeof fetch = fetch,
+): PathReaderQuiescer {
+  const baseUrl = thumbnailUrl.replace(/\/+$/, "");
+
+  const postJson = async (
+    endpoint: string,
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<void> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchFn(`${baseUrl}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      await response.body?.cancel();
+      if (!response.ok) {
+        console.warn(`Thumbnail quiesce ${endpoint} returned HTTP ${response.status}`);
+      }
+    } catch (err) {
+      console.warn(
+        `Thumbnail quiesce ${endpoint} failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  return {
+    quiesce: (relPath: string) =>
+      postJson(
+        "/cancel",
+        { path: relPath, hold_seconds: 10, drain_timeout: 2 },
+        3000,
+      ),
+    release: (relPath: string) =>
+      postJson("/cancel/release", { path: relPath }, 2000),
+  };
+}
+
 export interface LibraryIndexStatus extends LibraryStateCounts {
   ready: boolean;
   refreshing: boolean;
@@ -77,6 +128,7 @@ export class LibraryService {
   private readonly dbPath: string;
   private readonly dataDir: string;
   private readonly m3u8: M3u8Invalidator;
+  private readonly quiescer: PathReaderQuiescer;
   private ready = false;
   private refreshing = false;
   private started = false;
@@ -96,11 +148,13 @@ export class LibraryService {
       dataDir?: string;
       autoStart?: boolean;
       m3u8?: M3u8Invalidator;
+      quiescer?: PathReaderQuiescer;
     } = {},
   ) {
     this.dbPath = options.dbPath ?? CONFIG.LIBRARY_DB_PATH;
     this.dataDir = options.dataDir ?? CONFIG.DATA_DIR;
     this.m3u8 = options.m3u8 ?? m3u8Service;
+    this.quiescer = options.quiescer ?? createThumbnailQuiescer(CONFIG.THUMBNAIL_URL);
     if (options.autoStart) {
       this.start();
     }
@@ -602,24 +656,29 @@ export class LibraryService {
     const fullPath = join(this.dataDir, relPath);
     const legacyJsonPath = getLegacyJsonPath(fullPath);
 
-    await Deno.remove(fullPath);
+    await this.quiescer.quiesce(relPath);
     try {
-      await Deno.remove(fullPath + ".json");
-    } catch { /* JSON may not exist */ }
-    if (legacyJsonPath) {
+      await Deno.remove(fullPath);
       try {
-        await Deno.remove(legacyJsonPath);
-      } catch { /* Legacy JSON may not exist */ }
-    }
-    try {
-      await Deno.remove(fullPath + ".m3u8");
-    } catch { /* m3u8 may not exist */ }
-    this.m3u8.invalidate(relPath, fullPath);
+        await Deno.remove(fullPath + ".json");
+      } catch { /* JSON may not exist */ }
+      if (legacyJsonPath) {
+        try {
+          await Deno.remove(legacyJsonPath);
+        } catch { /* Legacy JSON may not exist */ }
+      }
+      try {
+        await Deno.remove(fullPath + ".m3u8");
+      } catch { /* m3u8 may not exist */ }
+      this.m3u8.invalidate(relPath, fullPath);
 
-    this.library = this.library.filter((v) => v.path !== relPath);
-    this.byPath.delete(relPath);
-    this.getStore().deletePath(relPath);
-    this.bumpRevision();
+      this.library = this.library.filter((v) => v.path !== relPath);
+      this.byPath.delete(relPath);
+      this.getStore().deletePath(relPath);
+      this.bumpRevision();
+    } finally {
+      await this.quiescer.release(relPath);
+    }
   }
 
   async moveVideo(relPath: string): Promise<string> {
@@ -631,66 +690,71 @@ export class LibraryService {
     const legacySrcJson = getLegacyJsonPath(fullSrcPath);
     const legacyDestJson = getLegacyJsonPath(fullDestPath);
 
-    await ensureDir(dirname(fullDestPath));
-    await Deno.rename(fullSrcPath, fullDestPath);
-
+    await this.quiescer.quiesce(relPath);
     try {
-      await Deno.rename(fullSrcPath + ".json", fullDestPath + ".json");
-    } catch { /* JSON may not exist */ }
-    if (legacySrcJson && legacyDestJson) {
+      await ensureDir(dirname(fullDestPath));
+      await Deno.rename(fullSrcPath, fullDestPath);
+
       try {
-        await Deno.rename(legacySrcJson, legacyDestJson);
-      } catch { /* Legacy JSON may not exist */ }
+        await Deno.rename(fullSrcPath + ".json", fullDestPath + ".json");
+      } catch { /* JSON may not exist */ }
+      if (legacySrcJson && legacyDestJson) {
+        try {
+          await Deno.rename(legacySrcJson, legacyDestJson);
+        } catch { /* Legacy JSON may not exist */ }
+      }
+      // Remove stale .m3u8 sidecars so playback regenerates init URIs for the destination path
+      try {
+        await Deno.remove(fullSrcPath + ".m3u8");
+      } catch { /* m3u8 may not exist */ }
+      try {
+        await Deno.remove(fullDestPath + ".m3u8");
+      } catch { /* m3u8 may not exist */ }
+      this.m3u8.invalidate(relPath, fullSrcPath);
+      this.m3u8.invalidate(destRelPath, fullDestPath);
+
+      let destSize = existing?.size ?? 0;
+      let destMtime = existing?.mtime ?? Date.now();
+      try {
+        const destInfo = await Deno.stat(fullDestPath);
+        destSize = destInfo.size;
+        destMtime = destInfo.mtime?.getTime() || destMtime;
+      } catch { /* fallback to existing metadata */ }
+
+      const classifications = Array.from(
+        new Set([...(existing?.classifications ?? []), "Upload"]),
+      ).sort();
+
+      const destEntry: VideoEntry = {
+        path: destRelPath,
+        name: destRelPath.split("/").pop() || destRelPath,
+        fullPath: fullDestPath,
+        size: destSize,
+        mtime: destMtime,
+        jsonMtime: existing?.jsonMtime,
+        duration: existing?.duration,
+        processed: existing?.processed,
+        state: existing?.state,
+        stride: existing?.stride,
+        classifications,
+        unplayable: existing?.unplayable,
+      };
+
+      this.library = this.library.filter((v) => v.path !== relPath && v.path !== destRelPath);
+      this.byPath.delete(relPath);
+      this.getStore().deletePath(relPath);
+
+      this.library.push(destEntry);
+      this.library.sort((a, b) => a.name.localeCompare(b.name));
+      this.byPath.set(destRelPath, destEntry);
+      this.getStore().upsertEntry(destEntry);
+
+      this.bumpRevision();
+      sseService.notifyUpdate();
+      return destRelPath;
+    } finally {
+      await this.quiescer.release(relPath);
     }
-    // Remove stale .m3u8 sidecars so playback regenerates init URIs for the destination path
-    try {
-      await Deno.remove(fullSrcPath + ".m3u8");
-    } catch { /* m3u8 may not exist */ }
-    try {
-      await Deno.remove(fullDestPath + ".m3u8");
-    } catch { /* m3u8 may not exist */ }
-    this.m3u8.invalidate(relPath, fullSrcPath);
-    this.m3u8.invalidate(destRelPath, fullDestPath);
-
-    let destSize = existing?.size ?? 0;
-    let destMtime = existing?.mtime ?? Date.now();
-    try {
-      const destInfo = await Deno.stat(fullDestPath);
-      destSize = destInfo.size;
-      destMtime = destInfo.mtime?.getTime() || destMtime;
-    } catch { /* fallback to existing metadata */ }
-
-    const classifications = Array.from(
-      new Set([...(existing?.classifications ?? []), "Upload"]),
-    ).sort();
-
-    const destEntry: VideoEntry = {
-      path: destRelPath,
-      name: destRelPath.split("/").pop() || destRelPath,
-      fullPath: fullDestPath,
-      size: destSize,
-      mtime: destMtime,
-      jsonMtime: existing?.jsonMtime,
-      duration: existing?.duration,
-      processed: existing?.processed,
-      state: existing?.state,
-      stride: existing?.stride,
-      classifications,
-      unplayable: existing?.unplayable,
-    };
-
-    this.library = this.library.filter((v) => v.path !== relPath && v.path !== destRelPath);
-    this.byPath.delete(relPath);
-    this.getStore().deletePath(relPath);
-
-    this.library.push(destEntry);
-    this.library.sort((a, b) => a.name.localeCompare(b.name));
-    this.byPath.set(destRelPath, destEntry);
-    this.getStore().upsertEntry(destEntry);
-
-    this.bumpRevision();
-    sseService.notifyUpdate();
-    return destRelPath;
   }
 }
 

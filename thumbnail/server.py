@@ -1,4 +1,5 @@
 import concurrent.futures
+import contextlib
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
@@ -27,6 +29,10 @@ MAX_CONCURRENT_DECODES = int(os.environ.get("MAX_CONCURRENT_DECODES", "4"))
 DECODE_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_DECODES)
 DECODE_TIMEOUT = int(os.environ.get("DECODE_TIMEOUT", "5"))
 
+MAX_CONCURRENT_CPU_DECODES = int(os.environ.get("MAX_CONCURRENT_CPU_DECODES", "4"))
+CPU_DECODE_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_CPU_DECODES)
+CPU_DECODE_TIMEOUT = int(os.environ.get("CPU_DECODE_TIMEOUT", "15"))
+
 MAX_CONCURRENT_SUMMARIES = int(os.environ.get("MAX_CONCURRENT_SUMMARIES", "2"))
 SUMMARY_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_SUMMARIES)
 SUMMARY_TIMEOUT = int(os.environ.get("SUMMARY_TIMEOUT", "120"))
@@ -40,6 +46,19 @@ ACTIVE_DECODES = 0
 ACTIVE_SUMMARIES = 0
 LAST_USER_REQUEST_MONO: float | None = None
 
+PATH_OPS_COND = threading.Condition(threading.Lock())
+ACTIVE_PATH_OPS: dict[str, int] = {}
+ACTIVE_PATH_PROCS: dict[str, set[subprocess.Popen[bytes]]] = {}
+CANCELLED_PATHS: dict[str, float] = {}
+
+
+class _PathCancelledError(Exception):
+    """Raised when in-flight thumbnail work for a video path is cancelled."""
+
+
+def _normalize_rel_path(rel_path: str) -> str:
+    return rel_path.lstrip("/")
+
 
 def reset_activity_state() -> None:
     global ACTIVE_DECODES, ACTIVE_SUMMARIES, LAST_USER_REQUEST_MONO
@@ -47,6 +66,162 @@ def reset_activity_state() -> None:
         ACTIVE_DECODES = 0
         ACTIVE_SUMMARIES = 0
         LAST_USER_REQUEST_MONO = None
+    with PATH_OPS_COND:
+        ACTIVE_PATH_OPS.clear()
+        ACTIVE_PATH_PROCS.clear()
+        CANCELLED_PATHS.clear()
+
+
+def _is_path_cancelled_locked(norm_path: str) -> bool:
+    expiry = CANCELLED_PATHS.get(norm_path)
+    if expiry is None:
+        return False
+    if time.monotonic() >= expiry:
+        CANCELLED_PATHS.pop(norm_path, None)
+        return False
+    return True
+
+
+def _is_path_cancelled(rel_path: str) -> bool:
+    norm_path = _normalize_rel_path(rel_path)
+    with PATH_OPS_COND:
+        return _is_path_cancelled_locked(norm_path)
+
+
+@contextlib.contextmanager
+def _track_path_operation(rel_path: str) -> Iterator[None]:
+    norm_path = _normalize_rel_path(rel_path)
+    with PATH_OPS_COND:
+        ACTIVE_PATH_OPS[norm_path] = ACTIVE_PATH_OPS.get(norm_path, 0) + 1
+    try:
+        yield
+    finally:
+        with PATH_OPS_COND:
+            remaining = ACTIVE_PATH_OPS.get(norm_path, 1) - 1
+            if remaining <= 0:
+                ACTIVE_PATH_OPS.pop(norm_path, None)
+            else:
+                ACTIVE_PATH_OPS[norm_path] = remaining
+            PATH_OPS_COND.notify_all()
+
+
+def cancel_path_operations(
+    rel_path: str,
+    hold_seconds: float = 10.0,
+    drain_timeout: float = 2.0,
+) -> dict[str, object]:
+    norm_path = _normalize_rel_path(rel_path)
+    clamped_hold = max(0.0, min(60.0, hold_seconds))
+    clamped_drain = max(0.0, min(10.0, drain_timeout))
+    deadline = time.monotonic() + clamped_drain
+    term_deadline = min(deadline, time.monotonic() + 0.5)
+    signaled_pids: set[int] = set()
+
+    with PATH_OPS_COND:
+        if clamped_hold > 0.0:
+            CANCELLED_PATHS[norm_path] = time.monotonic() + clamped_hold
+        initial_procs = list(ACTIVE_PATH_PROCS.get(norm_path, ()))
+
+    for proc in initial_procs:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                signaled_pids.add(id(proc))
+            except OSError:
+                pass
+
+    with PATH_OPS_COND:
+        while ACTIVE_PATH_OPS.get(norm_path, 0) > 0:
+            wait_remaining = term_deadline - time.monotonic()
+            if wait_remaining <= 0.0:
+                break
+            PATH_OPS_COND.wait(timeout=wait_remaining)
+        kill_candidates = list(set(initial_procs) | set(ACTIVE_PATH_PROCS.get(norm_path, ())))
+
+    for proc in kill_candidates:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                signaled_pids.add(id(proc))
+            except OSError:
+                pass
+
+    with PATH_OPS_COND:
+        while ACTIVE_PATH_OPS.get(norm_path, 0) > 0:
+            wait_remaining = deadline - time.monotonic()
+            if wait_remaining <= 0.0:
+                break
+            PATH_OPS_COND.wait(timeout=wait_remaining)
+        remaining_ops = ACTIVE_PATH_OPS.get(norm_path, 0)
+
+    return {
+        "cancelled": len(signaled_pids),
+        "drained": remaining_ops == 0,
+        "remaining_ops": remaining_ops,
+    }
+
+
+def release_path_cancellation(rel_path: str) -> None:
+    norm_path = _normalize_rel_path(rel_path)
+    with PATH_OPS_COND:
+        CANCELLED_PATHS.pop(norm_path, None)
+
+
+def _run_subprocess(
+    cmd: list[str],
+    *,
+    rel_path: str,
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    norm_path = _normalize_rel_path(rel_path)
+    with PATH_OPS_COND:
+        if _is_path_cancelled_locked(norm_path):
+            raise _PathCancelledError(norm_path)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    cancelled_before_register = False
+    with PATH_OPS_COND:
+        if _is_path_cancelled_locked(norm_path):
+            cancelled_before_register = True
+        else:
+            ACTIVE_PATH_PROCS.setdefault(norm_path, set()).add(proc)
+
+    if cancelled_before_register:
+        try:
+            proc.terminate()
+            proc.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        except OSError:
+            pass
+        raise _PathCancelledError(norm_path)
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        with PATH_OPS_COND:
+            proc_set = ACTIVE_PATH_PROCS.get(norm_path)
+            if proc_set is not None:
+                proc_set.discard(proc)
+                if not proc_set:
+                    ACTIVE_PATH_PROCS.pop(norm_path, None)
+            PATH_OPS_COND.notify_all()
+
+    if _is_path_cancelled(norm_path):
+        raise _PathCancelledError(norm_path)
+
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _begin_work(kind: str, is_seed: bool) -> None:
@@ -208,6 +383,7 @@ def _extract_fmp4_fragments_by_index(
     target_path: Path,
     selected_indices: list[int],
     expected_total: int,
+    rel_path: str | None = None,
 ) -> Fmp4SliceBundle | None:
     """Walk top-level fMP4 moof+mdat headers and read only the selected GOP byte ranges."""
     init_info = _read_fmp4_init_bytes(target_path)
@@ -220,6 +396,8 @@ def _extract_fmp4_fragments_by_index(
         with target_path.open("rb") as handle:
             pos = init_end
             while pos + 8 <= file_size:
+                if rel_path is not None and _is_path_cancelled(rel_path):
+                    raise _PathCancelledError(_normalize_rel_path(rel_path))
                 handle.seek(pos)
                 box_hdr = handle.read(8)
                 if len(box_hdr) < 8:
@@ -277,6 +455,8 @@ def _extract_fmp4_fragments_by_index(
         fragments: list[Fmp4Fragment] = []
         with target_path.open("rb") as handle:
             for moof_off, moof_sz, pair_total in mapped_pairs:
+                if rel_path is not None and _is_path_cancelled(rel_path):
+                    raise _PathCancelledError(_normalize_rel_path(rel_path))
                 handle.seek(moof_off)
                 raw_bytes = handle.read(pair_total)
                 if len(raw_bytes) != pair_total:
@@ -427,6 +607,91 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.handle_request(send_body=True)
 
+    def do_POST(self) -> None:
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path.rstrip("/")
+
+        if path not in ("/cancel", "/cancel/release"):
+            self.send_error(404, "Endpoint not found")
+            return
+
+        payload = self._read_json_body()
+        if payload is None:
+            self.send_error(400, "Invalid JSON body")
+            return
+
+        raw_path = payload.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            self.send_error(400, "Missing required field: path")
+            return
+        rel_path = _normalize_rel_path(raw_path.strip())
+
+        if path == "/cancel/release":
+            release_path_cancellation(rel_path)
+            self._send_json_response(200, {"released": True})
+            return
+
+        raw_hold = payload.get("hold_seconds", 10.0)
+        raw_drain = payload.get("drain_timeout", 2.0)
+        if (
+            isinstance(raw_hold, bool)
+            or not isinstance(raw_hold, (int, float))
+            or isinstance(raw_drain, bool)
+            or not isinstance(raw_drain, (int, float))
+        ):
+            self.send_error(400, "hold_seconds and drain_timeout must be numbers")
+            return
+
+        result = cancel_path_operations(
+            rel_path,
+            hold_seconds=float(raw_hold),
+            drain_timeout=float(raw_drain),
+        )
+        self._send_json_response(200, result)
+
+    def _read_json_body(self, max_bytes: int = 16384) -> dict[str, object] | None:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return None
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            return None
+        if content_length < 0 or content_length > max_bytes:
+            return None
+        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        if not raw_body:
+            return None
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _send_json_response(
+        self,
+        status: int,
+        payload: dict[str, object],
+        send_body: bool = True,
+    ) -> None:
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        if send_body:
+            try:
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _send_cancelled_response(self, rel_path: str) -> None:
+        logger.info("Thumbnail request cancelled for %s", rel_path)
+        try:
+            self.send_error(503, "Thumbnail request cancelled")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _is_seed_request(self) -> bool:
         purpose = self.headers.get("X-Pan-Purpose") or ""
         return purpose.strip().lower() == "seed"
@@ -436,13 +701,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         path = parsed_url.path.rstrip("/")
 
         if path in ("", "/health"):
-            payload = (json.dumps(get_health_snapshot(), separators=(",", ":")) + "\n").encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            if send_body:
-                self.wfile.write(payload)
+            self._send_json_response(200, get_health_snapshot(), send_body=send_body)
             return
 
         if path != "/thumbnail":
@@ -454,10 +713,11 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         if not rel_path:
             self.send_error(400, "Missing required query parameter: path")
             return
+        rel_path = _normalize_rel_path(rel_path)
 
         try:
             # Prevent directory traversal
-            target_path = (DATA_DIR / rel_path.lstrip("/")).resolve()
+            target_path = (DATA_DIR / rel_path).resolve()
             if not target_path.is_relative_to(DATA_DIR):
                 self.send_error(403, "Access denied")
                 return
@@ -472,6 +732,14 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         mode = params.get("mode", ["frame"])[0].strip().lower() or "frame"
         if mode not in ("frame", "chrono", "filmstrip"):
             self.send_error(400, f"Invalid mode parameter: {mode}")
+            return
+
+        if _is_path_cancelled(rel_path):
+            self._send_cancelled_response(rel_path)
+            return
+
+        if self._is_client_disconnected():
+            logger.info("Client disconnected before %s decode started for %s", mode, rel_path)
             return
 
         if mode in ("chrono", "filmstrip"):
@@ -518,33 +786,61 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         vf_filters.append(f"scale='min({size},iw)':-1")
         vf = ",".join(vf_filters)
 
-        # Acquire concurrency semaphore to stay strictly within NVDEC hardware session limits
+        # Acquire concurrency semaphores to stay strictly within NVDEC and CPU fallback limits
         is_seed = self._is_seed_request()
         _begin_work("decode", is_seed=is_seed)
         try:
-            acquired = DECODE_SEMAPHORE.acquire(timeout=5)
-            if not acquired:
-                logger.info("GPU decode queue busy for %s, falling back directly to CPU decode", rel_path)
-                jpeg_bytes = self._decode_frame_cpu(target_path, rel_path, timestamp, vf)
-                if jpeg_bytes is None:
-                    self.send_error(500, "Frame decode failed")
+            with _track_path_operation(rel_path):
+                try:
+                    jpeg_bytes: bytes | None = None
+                    acquired_gpu = DECODE_SEMAPHORE.acquire(timeout=DECODE_TIMEOUT)
+                    if acquired_gpu:
+                        try:
+                            if _is_path_cancelled(rel_path):
+                                self._send_cancelled_response(rel_path)
+                                return
+                            if self._is_client_disconnected():
+                                logger.info("Client disconnected before GPU decode for %s", rel_path)
+                                return
+                            jpeg_bytes = self._decode_frame_gpu(target_path, rel_path, timestamp, vf)
+                        finally:
+                            DECODE_SEMAPHORE.release()
+                    else:
+                        logger.info("GPU decode queue busy for %s, falling back to CPU decode", rel_path)
+
+                    if jpeg_bytes is None:
+                        if self._is_client_disconnected():
+                            logger.info("Client disconnected before CPU fallback for %s", rel_path)
+                            return
+                        if _is_path_cancelled(rel_path):
+                            self._send_cancelled_response(rel_path)
+                            return
+                        acquired_cpu = CPU_DECODE_SEMAPHORE.acquire(timeout=CPU_DECODE_TIMEOUT)
+                        if not acquired_cpu:
+                            logger.warning("CPU fallback decode queue saturated for %s", rel_path)
+                            self.send_error(503, "Decode queue busy")
+                            return
+                        try:
+                            if _is_path_cancelled(rel_path):
+                                self._send_cancelled_response(rel_path)
+                                return
+                            if self._is_client_disconnected():
+                                logger.info("Client disconnected before CPU decode for %s", rel_path)
+                                return
+                            if acquired_gpu:
+                                logger.info("Retrying frame decode via CPU for %s at %.3fs", rel_path, timestamp)
+                            jpeg_bytes = self._decode_frame_cpu(target_path, rel_path, timestamp, vf)
+                        finally:
+                            CPU_DECODE_SEMAPHORE.release()
+
+                    if jpeg_bytes is None:
+                        self.send_error(500, "Frame decode failed")
+                        return
+
+                    self._send_image_response(jpeg_bytes, send_body=send_body)
+                except _PathCancelledError:
+                    self._send_cancelled_response(rel_path)
                     return
-                self._send_image_response(jpeg_bytes, send_body=send_body)
-                return
-
-            try:
-                jpeg_bytes = self._decode_frame_gpu(target_path, rel_path, timestamp, vf)
-                if jpeg_bytes is None:
-                    logger.info("Retrying frame decode via CPU for %s at %.3fs", rel_path, timestamp)
-                    jpeg_bytes = self._decode_frame_cpu(target_path, rel_path, timestamp, vf)
-
-                if jpeg_bytes is None:
-                    self.send_error(500, "Frame decode failed")
-                    return
-
-                self._send_image_response(jpeg_bytes, send_body=send_body)
-            finally:
-                DECODE_SEMAPHORE.release()
         finally:
             _end_work("decode", is_seed=is_seed)
 
@@ -578,12 +874,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         ]
 
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=DECODE_TIMEOUT,
-                check=False,
             )
             if proc.returncode == 0 and proc.stdout:
                 return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
@@ -637,12 +931,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             "pipe:1",
         ]
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=30,
-                check=False,
             )
             if proc.returncode == 0 and proc.stdout:
                 return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
@@ -691,12 +983,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             "pipe:1",
         ]
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=30,
-                check=False,
             )
             if proc.returncode == 0 and proc.stdout:
                 jpeg_bytes = proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
@@ -771,62 +1061,71 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         is_seed = self._is_seed_request()
         _begin_work("summary", is_seed=is_seed)
         try:
-            acquired = SUMMARY_SEMAPHORE.acquire(timeout=SUMMARY_TIMEOUT)
-            if not acquired:
-                logger.warning("Summary queue saturated for %s (mode=%s)", rel_path, mode)
-                self.send_error(503, "Summary generation queue busy")
-                return
+            with _track_path_operation(rel_path):
+                try:
+                    acquired = SUMMARY_SEMAPHORE.acquire(timeout=SUMMARY_TIMEOUT)
+                    if not acquired:
+                        logger.warning("Summary queue saturated for %s (mode=%s)", rel_path, mode)
+                        self.send_error(503, "Summary generation queue busy")
+                        return
 
-            try:
-                if self._is_client_disconnected():
-                    logger.info("Client disconnected before %s summary started for %s", mode, rel_path)
-                    return
-
-                with tempfile.TemporaryDirectory(dir=_resolve_temp_dir()) as temp_dir_str:
-                    temp_dir = Path(temp_dir_str)
-                    if mode == "chrono":
-                        jpeg_bytes, error_msg, status_code = self._render_chrono_summary(
-                            target_path,
-                            rel_path,
-                            out_width,
-                            out_height,
-                            temp_dir,
-                        )
-                        if jpeg_bytes is None:
-                            self.send_error(status_code, error_msg or "Chrono summary generation failed")
+                    try:
+                        if _is_path_cancelled(rel_path):
+                            self._send_cancelled_response(rel_path)
                             return
-                    else:
-                        bundle = self._slice_fmp4_bundle(
-                            target_path,
-                            seek_count=tile_count,
-                            max_pairs_per_seek=1,
-                        )
-                        duration_val = 0.0
-                        if bundle is None:
-                            probed = self._probe_duration(target_path, rel_path)
-                            if probed is None or probed <= 0.0:
-                                self.send_error(500, "Failed to probe video duration")
-                                return
-                            duration_val = probed
+                        if self._is_client_disconnected():
+                            logger.info("Client disconnected before %s summary started for %s", mode, rel_path)
+                            return
 
-                        jpeg_bytes = self._render_filmstrip(
-                            target_path,
-                            rel_path,
-                            duration_val,
-                            tile_count,
-                            tile_width,
-                            tile_height,
-                            bundle=bundle,
-                            temp_dir=temp_dir,
-                        )
+                        with tempfile.TemporaryDirectory(dir=_resolve_temp_dir()) as temp_dir_str:
+                            temp_dir = Path(temp_dir_str)
+                            if mode == "chrono":
+                                jpeg_bytes, error_msg, status_code = self._render_chrono_summary(
+                                    target_path,
+                                    rel_path,
+                                    out_width,
+                                    out_height,
+                                    temp_dir,
+                                )
+                                if jpeg_bytes is None:
+                                    self.send_error(status_code, error_msg or "Chrono summary generation failed")
+                                    return
+                            else:
+                                bundle = self._slice_fmp4_bundle(
+                                    target_path,
+                                    seek_count=tile_count,
+                                    max_pairs_per_seek=1,
+                                    rel_path=rel_path,
+                                )
+                                duration_val = 0.0
+                                if bundle is None:
+                                    probed = self._probe_duration(target_path, rel_path)
+                                    if probed is None or probed <= 0.0:
+                                        self.send_error(500, "Failed to probe video duration")
+                                        return
+                                    duration_val = probed
 
-                if jpeg_bytes is None:
-                    self.send_error(500, f"{mode.capitalize()} summary generation failed")
+                                jpeg_bytes = self._render_filmstrip(
+                                    target_path,
+                                    rel_path,
+                                    duration_val,
+                                    tile_count,
+                                    tile_width,
+                                    tile_height,
+                                    bundle=bundle,
+                                    temp_dir=temp_dir,
+                                )
+
+                        if jpeg_bytes is None:
+                            self.send_error(500, f"{mode.capitalize()} summary generation failed")
+                            return
+
+                        self._send_image_response(jpeg_bytes, send_body=send_body)
+                    finally:
+                        SUMMARY_SEMAPHORE.release()
+                except _PathCancelledError:
+                    self._send_cancelled_response(rel_path)
                     return
-
-                self._send_image_response(jpeg_bytes, send_body=send_body)
-            finally:
-                SUMMARY_SEMAPHORE.release()
         finally:
             _end_work("summary", is_seed=is_seed)
 
@@ -902,6 +1201,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                     target_path,
                     selected_indices,
                     expected_total=len(scores),
+                    rel_path=rel_path,
                 )
                 if bundle is not None:
                     selected_mp4 = _write_concat_fmp4(
@@ -1057,6 +1357,7 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
         seek_count: int,
         max_pairs_per_seek: int = 2,
         pinned_ratios: list[float] | None = None,
+        rel_path: str | None = None,
     ) -> Fmp4SliceBundle | None:
         """Directly slice GOP fragments out of unindexed fMP4 files in parallel O(1) seeks."""
         try:
@@ -1083,6 +1384,8 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
                 read_tasks.append((raw_offset, clamped_pos, False))
 
             def read_one_window(task: tuple[int, int, bool]) -> list[Fmp4Fragment]:
+                if rel_path is not None and _is_path_cancelled(rel_path):
+                    raise _PathCancelledError(_normalize_rel_path(rel_path))
                 target_offset, read_pos, is_pinned = task
                 with target_path.open("rb") as reader:
                     reader.seek(read_pos)
@@ -1220,12 +1523,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             "-",
         ]
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=SUMMARY_TIMEOUT,
-                check=False,
             )
             if proc.returncode != 0:
                 err_text = self._decode_text(proc.stderr)
@@ -1410,12 +1711,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
             str(target_path),
         ]
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=30,
-                check=False,
             )
             if proc.returncode != 0 or not proc.stdout:
                 err_text = self._decode_text(proc.stderr).strip()
@@ -1739,12 +2038,10 @@ class ThumbnailHandler(BaseHTTPRequestHandler):
 
     def _run_summary_ffmpeg(self, cmd: list[str], rel_path: str, mode: str) -> bytes | None:
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                rel_path=rel_path,
                 timeout=SUMMARY_TIMEOUT,
-                check=False,
             )
             if proc.returncode == 0 and proc.stdout:
                 return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("latin1")
@@ -1793,11 +2090,12 @@ def run() -> None:
     server_address = ("0.0.0.0", PORT)
     httpd = ThreadingHTTPServer(server_address, ThumbnailHandler)
     logger.info(
-        "Thumbnail service listening on port %d (data: %s, ffmpeg: %s, max_concurrent_gpu: %d)",
+        "Thumbnail service listening on port %d (data: %s, ffmpeg: %s, max_concurrent_gpu: %d, max_concurrent_cpu: %d)",
         PORT,
         DATA_DIR,
         FFMPEG_BIN,
         MAX_CONCURRENT_DECODES,
+        MAX_CONCURRENT_CPU_DECODES,
     )
     try:
         httpd.serve_forever()

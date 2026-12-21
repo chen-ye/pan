@@ -115,14 +115,8 @@ volumes:
   app_data:
   thumbnail_cache:
   nvr_data:
-    driver: rclone
+    driver: local
     driver_opts:
-      remote: "${RCLONE_REMOTE}"
-      vfs-cache-mode: "${RCLONE_VFS_CACHE_MODE:-full}"
-      vfs-cache-max-size: "${RCLONE_VFS_CACHE_MAX_SIZE:-50G}"
-      vfs-cache-max-age: "${RCLONE_VFS_CACHE_MAX_AGE:-24h}"
-      vfs-read-ahead: "${RCLONE_VFS_READ_AHEAD:-128M}"
-      vfs-read-chunk-size: "${RCLONE_VFS_READ_CHUNK_SIZE:-128M}"
-      vfs-read-chunk-streams: "${RCLONE_VFS_READ_CHUNK_STREAMS:-0}"
-      dir-cache-time: "${RCLONE_DIR_CACHE_TIME:-15m}"
-      allow_other: "true"
+      type: cifs
+      device: "//${TRUENAS_HOST}/${TRUENAS_SMB_SHARE}"
+      o: "username=${TRUENAS_SMB_USER},password=${TRUENAS_SMB_PASS},vers=3.1.1,iocharset=utf8"
